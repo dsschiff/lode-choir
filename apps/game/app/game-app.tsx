@@ -6,12 +6,14 @@ import {
   HEART_NOTE_PHRASES,
   LORE,
   MODULES,
+  MOON_CONTRACTS,
   RELICS,
   applyCommand,
   createLegacyState,
   createRun,
   deserialize,
   deserializeLegacy,
+  evaluateMoonContract,
   forecastRoomAssignment,
   legalCommands,
   recordLegacyRun,
@@ -20,6 +22,7 @@ import {
   selectGameView,
   serialize,
   serializeLegacy,
+  summarizeReplayShifts,
   type Command,
   type CrewId,
   type EndingId,
@@ -29,7 +32,9 @@ import {
   type GameView,
   type LegacyState,
   type ModuleId,
+  type MoonContract,
   type RelicId,
+  type ReplayShiftSummary,
   type RoomAssignmentForecast,
   type RunMode,
   type RunRecord,
@@ -790,6 +795,31 @@ function FinalePanel({ view, onChoose }: { view: GameView; onChoose: (ending: En
   );
 }
 
+function buildChallengeUrl(seed: string, runMode: RunMode): string {
+  const replayUrl = new URL(window.location.pathname, window.location.href);
+  replayUrl.searchParams.set('seed', seed);
+  replayUrl.searchParams.set('mode', runMode);
+  return replayUrl.toString();
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const field = document.createElement('textarea');
+    field.value = text;
+    field.setAttribute('readonly', '');
+    field.style.position = 'fixed';
+    field.style.opacity = '0';
+    document.body.append(field);
+    field.select();
+    const copied = document.execCommand('copy');
+    field.remove();
+    return copied;
+  }
+}
+
 function CompletionPanel({ view, onNewRun, onChronicle }: { view: GameView; onNewRun: () => void; onChronicle: () => void }) {
   const won = view.state.status === 'won';
   const modeLabel = view.state.runMode === 'black_descent' ? 'BLACK DESCENT · 1.25×' : 'STANDARD DESCENT · 1×';
@@ -807,9 +837,6 @@ function CompletionPanel({ view, onNewRun, onChronicle }: { view: GameView; onNe
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { heading.current?.focus(); }, []);
   const copyReport = async () => {
-    const replayUrl = new URL(window.location.pathname, window.location.href);
-    replayUrl.searchParams.set('seed', view.state.seed);
-    replayUrl.searchParams.set('mode', view.state.runMode);
     const outcome = won ? ENDINGS[view.state.ending ?? 'harmonize'].title : 'Orison went dark';
     const report = [
       `LODE CHOIR // ${won ? 'CONCORDANT' : 'SILENCED'}`,
@@ -817,23 +844,9 @@ function CompletionPanel({ view, onNewRun, onChronicle }: { view: GameView; onNe
       `Seed: ${view.state.seed}`,
       `Score: ${score.total} · Shift: ${view.state.shift}/7 · Notes: ${view.state.heartNotes}/3 · Hull: ${view.state.integrity}`,
       ...(view.state.heartNotes > 0 ? [`Signal: ${HEART_NOTE_PHRASES.slice(0, view.state.heartNotes).join(' / ')}`] : []),
-      `Replay this signal: ${replayUrl.toString()}`,
+      `Replay this signal: ${buildChallengeUrl(view.state.seed, view.state.runMode)}`,
     ].join('\n');
-    let copied = false;
-    try {
-      await navigator.clipboard.writeText(report);
-      copied = true;
-    } catch {
-      const field = document.createElement('textarea');
-      field.value = report;
-      field.setAttribute('readonly', '');
-      field.style.position = 'fixed';
-      field.style.opacity = '0';
-      document.body.append(field);
-      field.select();
-      copied = document.execCommand('copy');
-      field.remove();
-    }
+    const copied = await copyTextToClipboard(report);
     setReportCopied(copied);
     if (copied) window.setTimeout(() => setReportCopied(false), 1600);
   };
@@ -877,7 +890,63 @@ function CompletionPanel({ view, onNewRun, onChronicle }: { view: GameView; onNe
   );
 }
 
+function ReplayDossierModal({ record, shifts, onClose }: {
+  record: RunRecord;
+  shifts: readonly ReplayShiftSummary[];
+  onClose: () => void;
+}) {
+  const [linkCopied, setLinkCopied] = useState(false);
+  useEffect(() => {
+    const closeOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', closeOnEscape);
+    return () => window.removeEventListener('keydown', closeOnEscape);
+  }, [onClose]);
+  const outcome = record.outcome === 'won' && record.ending ? ENDINGS[record.ending].title : 'Orison went dark';
+  const relic = record.startingRelic ? RELICS.find((candidate) => candidate.id === record.startingRelic) : null;
+  const copyLink = async () => {
+    const copied = await copyTextToClipboard(buildChallengeUrl(record.seed, record.runMode));
+    setLinkCopied(copied);
+    if (copied) window.setTimeout(() => setLinkCopied(false), 1600);
+  };
+  return (
+    <div className="room-inspector-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="room-inspector dossier" role="dialog" aria-modal="true" aria-labelledby="dossier-title" data-testid="replay-dossier">
+        <button type="button" className="inspector-close" onClick={onClose} aria-label="Close expedition dossier">×</button>
+        <span className="kicker">SHIFT-BY-SHIFT EXPEDITION DOSSIER</span>
+        <h2 id="dossier-title">{outcome}</h2>
+        <p>
+          {record.outcome === 'won' ? 'CONCORDANT' : 'SILENCED'} · {record.runMode === 'black_descent' ? 'BLACK DESCENT' : 'STANDARD'} · SEED {record.seed} · SCORE {record.score}{relic ? ` · ${relic.name}` : ''}
+        </p>
+        <button type="button" className="dossier-copy" onClick={copyLink} data-testid="copy-challenge-link">
+          {linkCopied ? 'CHALLENGE LINK COPIED' : 'COPY SEEDED CHALLENGE LINK'}
+        </button>
+        <span className="sr-only" role="status" aria-live="polite">{linkCopied ? 'Seeded challenge link copied to clipboard.' : ''}</span>
+        <ol data-testid="dossier-shifts">
+          {shifts.map((entry) => (
+            <li key={entry.shift}>
+              <header>
+                <b>SHIFT {entry.shift}/7</b>
+                <span className="route-kind">{entry.routeKind}</span>
+                <strong>{entry.routeTitle}</strong>
+              </header>
+              <span><b>STAFF</b> {entry.staffing.map((room) => `${room.moduleName} (${room.crewName.split(' ')[0]})`).join(' · ')}{entry.routeLeaderName ? ` · LEADER: ${entry.routeLeaderName}` : ''}</span>
+              {entry.eventTitle && <span><b>EVENT</b> {entry.eventTitle} — {entry.eventChoiceLabel}</span>}
+              {entry.workshopAction && <span><b>WORKSHOP</b> {entry.workshopAction}</span>}
+              <span><b>END</b> HULL {entry.integrity}/{entry.maxIntegrity} · PRO {entry.resources.provisions} · ALY {entry.resources.alloy} · LUM {entry.resources.lumen} · NOTES {entry.heartNotes}/3</span>
+              <span><b>CREW</b> {entry.crew.map((member) => `${member.name.split(' ')[0]} V${member.vowProgress}/3${member.scar ? ' SCAR' : ''}`).join(' · ')}</span>
+              {entry.outcomeNote && <em>{entry.outcomeNote}</em>}
+            </li>
+          ))}
+        </ol>
+        <button type="button" className="inspector-done" onClick={onClose}>RETURN TO CHRONICLE</button>
+      </section>
+    </div>
+  );
+}
+
 function Chronicle({ legacy, onRetry, onBack }: { legacy: LegacyState; onRetry: (record: RunRecord) => void; onBack: () => void }) {
+  const [activeDossierIndex, setActiveDossierIndex] = useState<number | null>(null);
+  const replayDossiers = useMemo(() => legacy.records.map((record) => summarizeReplayShifts(record)), [legacy.records]);
   const standardScores = legacy.records.filter((record) => record.runMode === 'standard' && record.scoreVersion === 2).map((record) => record.score);
   const blackScores = legacy.records.filter((record) => record.runMode === 'black_descent' && record.scoreVersion === 2).map((record) => record.score);
   const crewEchoes = CREW.map((definition) => {
@@ -890,6 +959,8 @@ function Chronicle({ legacy, onRetry, onBack }: { legacy: LegacyState; onRetry: 
       trust: records.length > 0 ? Math.max(...records.map((crew) => crew.loyalty)) : 0,
     };
   });
+  const activeRecord = activeDossierIndex !== null ? legacy.records[activeDossierIndex] ?? null : null;
+  const activeShifts = activeDossierIndex !== null ? replayDossiers[activeDossierIndex] ?? null : null;
   return (
     <MenuPage eyebrow="EXPEDITION ARCHIVE" title="The Chronicle" onBack={onBack}>
       <div className="chronicle-summary">
@@ -910,6 +981,7 @@ function Chronicle({ legacy, onRetry, onBack }: { legacy: LegacyState; onRetry: 
       {legacy.records.length ? <ol className="run-history">{legacy.records.map((record, index) => {
         const relic = record.startingRelic ? RELICS.find((candidate) => candidate.id === record.startingRelic) : null;
         const outcome = record.outcome === 'won' && record.ending ? ENDINGS[record.ending].title : 'Orison went dark';
+        const shifts = replayDossiers[index];
         return <li key={`${record.seed}-${index}`}>
           <span className={record.outcome === 'won' ? 'is-win' : 'is-loss'}>{record.outcome === 'won' ? 'CONCORDANT' : 'SILENCED'} · {record.runMode === 'black_descent' ? 'BLACK DESCENT' : 'STANDARD'}</span>
           <strong>{outcome}</strong><b>{record.score}</b>
@@ -918,9 +990,13 @@ function Chronicle({ legacy, onRetry, onBack }: { legacy: LegacyState; onRetry: 
             const definition = CREW.find((candidate) => candidate.id === crew.id)!;
             return <span key={crew.id}><img src={`${BASE_PATH}/art/crew-${crew.id}.webp`} width="384" height="384" alt="" /><b>{definition.name}</b><small>VOW {crew.vowProgress}/3 · TRUST {crew.loyalty}{crew.signatureUnlocked ? ' · SIGNATURE' : ''}{crew.scarred ? ' · SCAR' : ''}</small></span>;
           })}</div>}
-          <button type="button" onClick={() => onRetry(record)}>PREPARE SAME SIGNAL</button>
+          <div className="run-actions">
+            {shifts && <button type="button" className="is-primary" onClick={() => { choirAudio.playCue('inspect'); setActiveDossierIndex(index); }} data-testid={`open-dossier-${index}`}>SHIFT DOSSIER ({shifts.length})</button>}
+            <button type="button" onClick={() => onRetry(record)}>PREPARE SAME SIGNAL</button>
+          </div>
         </li>;
       })}</ol> : <p className="empty-message">No completed expeditions yet.</p>}
+      {activeRecord && activeShifts && <ReplayDossierModal record={activeRecord} shifts={activeShifts} onClose={() => setActiveDossierIndex(null)} />}
       <h2>Recorded endings</h2>
       <div className="archive-grid">
         {(Object.keys(ENDINGS) as EndingId[]).map((id) => (
@@ -1168,13 +1244,15 @@ function ExpeditionMenu({ view, onNavigate, onTitle, onBack }: {
   );
 }
 
-function LoadoutPage({ seed, unlocked, selected, runMode, onSelect, onMode, onBegin, onBack }: {
+function LoadoutPage({ seed, unlocked, selected, runMode, records, onSelect, onMode, onLaunchContract, onBegin, onBack }: {
   seed: string;
   unlocked: readonly RelicId[];
   selected: RelicId | null;
   runMode: RunMode;
+  records: readonly RunRecord[];
   onSelect: (relicId: RelicId | null) => void;
   onMode: (runMode: RunMode) => void;
+  onLaunchContract: (contract: MoonContract) => void;
   onBegin: () => void;
   onBack: () => void;
 }) {
@@ -1229,6 +1307,32 @@ function LoadoutPage({ seed, unlocked, selected, runMode, onSelect, onMode, onBe
           );
         })}
       </div>
+      <section className="contracts" aria-labelledby="moon-contracts-title" data-testid="moon-contracts">
+        <span className="kicker">CURATED FIXED-SEED CHALLENGES</span>
+        <h2 id="moon-contracts-title">Moon Contracts</h2>
+        <div>
+          {MOON_CONTRACTS.map((contract) => {
+            const progress = evaluateMoonContract(contract, records);
+            const relic = contract.startingRelic ? RELICS.find((candidate) => candidate.id === contract.startingRelic) : null;
+            return (
+              <article className={`c-card ${contract.runMode === 'black_descent' ? 'is-black' : ''}`} key={contract.id} data-testid={`contract-${contract.id}`}>
+                <span>{contract.runMode === 'black_descent' ? 'BLACK DESCENT · 1.25×' : 'STANDARD'} · {relic ? relic.name : 'No relic'}</span>
+                <strong>{contract.title}</strong>
+                <p>{contract.premise}</p>
+                <small>BRZ {contract.targets.bronze} · SLV {contract.targets.silver} · GLD {contract.targets.gold}</small>
+                <small className={progress.medal ? 'has-medal' : ''}>
+                  {progress.medal
+                    ? `BEST ${progress.bestScore} · ${progress.medal.toUpperCase()} MEDAL`
+                    : progress.bestScore !== null
+                      ? `BEST ${progress.bestScore} · NO MEDAL`
+                      : `UNATTEMPTED · ${contract.seed}`}
+                </small>
+                <button type="button" onClick={() => onLaunchContract(contract)} data-testid={`launch-contract-${contract.id}`}>LAUNCH CONTRACT</button>
+              </article>
+            );
+          })}
+        </div>
+      </section>
       <div className="loadout-footer"><span>SEED // {seed}</span><button className="primary-action" type="button" onClick={onBegin} data-testid="begin-descent"><span>{runMode === 'black_descent' ? 'Start with Black Descent resources and scoring.' : 'Start with the selected equipment.'}</span><b>{runMode === 'black_descent' ? 'START BLACK DESCENT' : 'START EXPEDITION'}</b></button></div>
     </MenuPage>
   );
@@ -1605,7 +1709,7 @@ export function GameApp() {
 
   const shellClasses = ['app-root', settings.highContrast ? 'high-contrast' : '', settings.reducedMotion ? 'reduced-motion' : ''].filter(Boolean).join(' ');
   if (surface === 'title') return <div className={shellClasses}><TitleScreen seed={seed} hasSave={hasSave} savePreview={savePreview} notice={notice} onSeed={setSeed} onNew={() => prepareLoadout(seed, new URLSearchParams(window.location.search).get('mode') === 'black_descent' ? 'black_descent' : 'standard')} onContinue={continueRun} onNavigate={openMenuPage} /></div>;
-  if (surface === 'loadout') return <div className={shellClasses}><LoadoutPage seed={seed} unlocked={legacy.relics} selected={selectedRelic} runMode={selectedRunMode} onSelect={setSelectedRelic} onMode={setSelectedRunMode} onBegin={() => startRun(seed, selectedRelic, selectedRunMode, true)} onBack={goBack} /></div>;
+  if (surface === 'loadout') return <div className={shellClasses}><LoadoutPage seed={seed} unlocked={legacy.relics} selected={selectedRelic} runMode={selectedRunMode} records={legacy.records} onSelect={setSelectedRelic} onMode={setSelectedRunMode} onLaunchContract={(contract) => startRun(contract.seed, contract.startingRelic, contract.runMode, true)} onBegin={() => startRun(seed, selectedRelic, selectedRunMode, true)} onBack={goBack} /></div>;
   if (surface === 'prologue' && view) return <div className={shellClasses}><ProloguePage view={view} onEnter={() => { setSurface('game'); resetDocumentScroll(); void choirAudio.wake(); }} onAbort={() => { setSurface('loadout'); resetDocumentScroll(); }} /></div>;
   if (surface === 'pause' && view) return <div className={shellClasses}><ExpeditionMenu view={view} onNavigate={openMenuPage} onTitle={() => { setSurface('title'); resetDocumentScroll(); }} onBack={() => { setSurface('game'); resetDocumentScroll(); }} /></div>;
   if (surface === 'manual') return <div className={shellClasses}><ManualPage onBack={goBack} /></div>;

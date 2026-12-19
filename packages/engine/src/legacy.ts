@@ -1,5 +1,77 @@
-import { ENDINGS, LORE, ROUTES, STORY_EVENTS } from './data/content.ts';
-import type { CrewId, EndingId, GameState, LegacyState, RelicId, RunCrewRecord, RunRecord } from './types.ts';
+import { ENDINGS, LORE, MODULES, ROUTES, STORY_EVENTS } from './data/content.ts';
+import type { Command, CrewId, EndingId, GameState, LegacyState, ModuleId, RelicId, RunCrewRecord, RunRecord } from './types.ts';
+
+export const MAX_ARCHIVED_COMMAND_TRACE = 512;
+
+const VALID_CREW_IDS = new Set<CrewId>(['mara', 'tamsin', 'orin', 'sable']);
+const VALID_MODULE_IDS = new Set<ModuleId>(MODULES.map((module) => module.id));
+const VALID_ENDING_IDS = new Set<EndingId>(ENDINGS.map((ending) => ending.id));
+
+function isValidSlot(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 8;
+}
+
+function isValidInstanceId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128;
+}
+
+function normalizeCommand(value: unknown): Command | null {
+  if (!value || typeof value !== 'object') return null;
+  const candidate = value as Record<string, unknown>;
+  switch (candidate.type) {
+    case 'select_route':
+      return isValidInstanceId(candidate.instanceId) ? { type: 'select_route', instanceId: candidate.instanceId } : null;
+    case 'reserve_route':
+      return isValidInstanceId(candidate.instanceId) ? { type: 'reserve_route', instanceId: candidate.instanceId } : null;
+    case 'clear_route_reservation':
+      return { type: 'clear_route_reservation' };
+    case 'assign_crew':
+      return VALID_CREW_IDS.has(candidate.crewId as CrewId) && isValidSlot(candidate.slot)
+        ? { type: 'assign_crew', crewId: candidate.crewId as CrewId, slot: candidate.slot }
+        : null;
+    case 'assign_route_leader':
+      return VALID_CREW_IDS.has(candidate.crewId as CrewId)
+        ? { type: 'assign_route_leader', crewId: candidate.crewId as CrewId }
+        : null;
+    case 'unassign_crew':
+      return VALID_CREW_IDS.has(candidate.crewId as CrewId)
+        ? { type: 'unassign_crew', crewId: candidate.crewId as CrewId }
+        : null;
+    case 'resolve_shift':
+      return { type: 'resolve_shift' };
+    case 'choose_event':
+      return typeof candidate.choiceIndex === 'number' && Number.isInteger(candidate.choiceIndex) && candidate.choiceIndex >= 0 && candidate.choiceIndex <= 10
+        ? { type: 'choose_event', choiceIndex: candidate.choiceIndex }
+        : null;
+    case 'build_module':
+      return VALID_MODULE_IDS.has(candidate.moduleId as ModuleId) && isValidSlot(candidate.slot)
+        ? { type: 'build_module', moduleId: candidate.moduleId as ModuleId, slot: candidate.slot }
+        : null;
+    case 'upgrade_module':
+      return isValidSlot(candidate.slot) ? { type: 'upgrade_module', slot: candidate.slot } : null;
+    case 'repair_citadel':
+      return { type: 'repair_citadel' };
+    case 'skip_development':
+      return { type: 'skip_development' };
+    case 'choose_ending':
+      return VALID_ENDING_IDS.has(candidate.endingId as EndingId)
+        ? { type: 'choose_ending', endingId: candidate.endingId as EndingId }
+        : null;
+    default:
+      return null;
+  }
+}
+
+function normalizeCommandTrace(value: unknown): Command[] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_ARCHIVED_COMMAND_TRACE) return undefined;
+  const normalized: Command[] = [];
+  for (const item of value) {
+    const command = normalizeCommand(item);
+    if (!command) return undefined;
+    normalized.push(command);
+  }
+  return normalized;
+}
 
 const RELIC_ALIASES: Readonly<Record<string, RelicId>> = {
   heart_splinter: 'heart_splinter',
@@ -88,6 +160,7 @@ export function recordLegacyRun(legacy: LegacyState, run: GameState): LegacyStat
   for (const lore of LORE) {
     if (unlockTags.has(lore.unlockTag) && !next.lore.includes(lore.id)) next.lore.push(lore.id);
   }
+  const archivedTrace = normalizeCommandTrace(run.commandTrace);
   next.records.unshift({
     seed: run.seed,
     runMode: run.runMode,
@@ -110,6 +183,7 @@ export function recordLegacyRun(legacy: LegacyState, run: GameState): LegacyStat
       scarred: Boolean(crew.scar),
       signatureUnlocked: crew.signatureUnlocked,
     })),
+    ...(archivedTrace ? { commandTrace: archivedTrace } : {}),
   });
   next.records = next.records.slice(0, 12);
   return next;
@@ -147,6 +221,7 @@ function normalizeRecords(values: readonly unknown[]): RunRecord[] {
     const ending = record.ending === null || record.ending === undefined
       ? null
       : validEndings.has(record.ending) ? record.ending : null;
+    const commandTrace = normalizeCommandTrace(record.commandTrace);
     return [{
       seed: record.seed,
       runMode,
@@ -163,6 +238,7 @@ function normalizeRecords(values: readonly unknown[]): RunRecord[] {
       scars: Math.max(0, Math.round(record.scars ?? 0)),
       fulfilledVows: Math.max(0, Math.round(record.fulfilledVows ?? 0)),
       crew: normalizeCrew(record.crew),
+      ...(commandTrace ? { commandTrace } : {}),
     }];
   }).slice(0, 12);
 }
