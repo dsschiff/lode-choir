@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  activeModuleCouplings,
   applyCommand,
   baseScoreRun,
   createLegacyState,
   createRun,
   deserialize,
   deserializeLegacy,
+  forecastModulePlacement,
   forecastRoomAssignment,
   legalCommands,
   recordLegacyRun,
@@ -800,4 +802,164 @@ test('shift seven opens all three endings with enough Notes and otherwise loses'
   assert.equal(deadline.status, 'lost');
   assert.match(deadline.endingText!, /Shift seven/);
   assert.equal(selectGameView(deadline).endingNarrative, null);
+});
+
+test('forecastModulePlacement reports exact orthogonal couplings for placed and adjacent chambers without mutating state', () => {
+  const state = createRun({ seed: 'placement-couplings' });
+  const before = structuredClone(state);
+
+  const foundryHeart = forecastModulePlacement(state, 'foundry', 3);
+  assert.equal(foundryHeart.couplings.length, 1);
+  assert.equal(foundryHeart.couplings[0]!.id, 'heart_link');
+  assert.equal(foundryHeart.couplings[0]!.appliesTo, 'placed');
+
+  const foundryDrill = forecastModulePlacement(state, 'foundry', 4);
+  assert.equal(foundryDrill.couplings.length, 1);
+  assert.equal(foundryDrill.couplings[0]!.id, 'drill_link');
+  assert.equal(foundryDrill.couplings[0]!.partnerModuleId, 'deep_drill');
+  assert.equal(foundryDrill.couplings[0]!.appliesTo, 'placed');
+
+  assert.deepEqual(forecastModulePlacement(state, 'infirmary', 4).couplings, []);
+
+  const infirmaryWard = forecastModulePlacement(state, 'infirmary', 5);
+  assert.equal(infirmaryWard.couplings.length, 1);
+  assert.equal(infirmaryWard.couplings[0]!.id, 'ward_infirmary_link');
+  assert.equal(infirmaryWard.couplings[0]!.partnerModuleId, 'ward_array');
+
+  const resonanceWard = forecastModulePlacement(state, 'resonance_chamber', 5);
+  assert.equal(resonanceWard.couplings.length, 1);
+  assert.equal(resonanceWard.couplings[0]!.id, 'ward_resonance_link');
+  assert.equal(resonanceWard.couplings[0]!.partnerModuleId, 'ward_array');
+
+  assert.deepEqual(forecastModulePlacement(state, 'resonance_chamber', 8).couplings, []);
+  assert.deepEqual(state, before);
+
+  // Adjacent existing chamber coupling when placing partner second (synthetic layout)
+  const custom = createRun({ seed: 'adjacent-coupling' });
+  custom.modules = [
+    { id: 'heart_engine', slot: 0, level: 1, assignedCrew: null },
+    { id: 'foundry', slot: 4, level: 1, assignedCrew: null },
+    { id: 'infirmary', slot: 5, level: 1, assignedCrew: null },
+  ];
+  const drillPlaced = forecastModulePlacement(custom, 'deep_drill', 1);
+  assert.ok(drillPlaced.couplings.some((coupling) => coupling.id === 'heart_link' && coupling.appliesTo === 'placed'));
+  assert.ok(drillPlaced.couplings.some((coupling) => coupling.id === 'drill_link' && coupling.appliesTo === 'adjacent' && coupling.targetModuleId === 'foundry'));
+
+  const wardPlaced = forecastModulePlacement(custom, 'ward_array', 2);
+  assert.ok(wardPlaced.couplings.some((coupling) => coupling.id === 'ward_infirmary_link' && coupling.appliesTo === 'adjacent' && coupling.targetModuleId === 'infirmary'));
+
+  assert.throws(() => forecastModulePlacement(state, 'foundry', 0), /already occupied/);
+  assert.throws(() => forecastModulePlacement(state, 'foundry', 9), /Invalid chamber slot/);
+});
+
+test('secondary chamber couplings match forecast and shift resolution when rested or pressured', () => {
+  // 1. Foundry adjacent to Deep Drill (slot 4): +1 hull repair and +1 alloy when strain < 4
+  let foundryState = createRun({ seed: 'coupling-foundry' });
+  foundryState.integrity = 8;
+  foundryState.resources.alloy = 3;
+  foundryState.modules.push({ id: 'foundry', slot: 4, level: 1, assignedCrew: null });
+  foundryState = applyCommand(foundryState, { type: 'select_route', instanceId: foundryState.routeOffers[0]!.instanceId }).state;
+  foundryState = applyCommand(foundryState, { type: 'assign_crew', crewId: 'mara', slot: 0 }).state;
+  foundryState = applyCommand(foundryState, { type: 'assign_crew', crewId: 'orin', slot: 2 }).state;
+  foundryState = applyCommand(foundryState, { type: 'assign_crew', crewId: 'sable', slot: 4 }).state;
+  const foundryForecast = forecastRoomAssignment(foundryState, 4, 'sable');
+  assert.equal(foundryForecast.integrityRepair, 2);
+  assert.equal(foundryForecast.alloyCost, 1);
+  assert.equal(foundryForecast.resources.alloy, 1);
+  assert.ok(foundryForecast.conditions.some((line) => line.startsWith('DRILL LINK:')));
+  assert.ok(activeModuleCouplings(foundryState, 4).some((coupling) => coupling.id === 'drill_link'));
+  const foundryRoute = selectGameView(foundryState).routes.find((route) => route.instanceId === foundryState.selectedRoute)!.forecast;
+  const foundryResolved = applyCommand(foundryState, { type: 'resolve_shift' }).state;
+  assert.equal(foundryResolved.resources.alloy, foundryState.resources.alloy + (foundryRoute.rewards.alloy ?? 0));
+  assert.equal(foundryResolved.integrity, foundryRoute.integrityAfterMin);
+
+  // Pressured Foundry operator (strain >= 4) suppresses +1 alloy reclaim while preserving +1 hull repair
+  let pressuredFoundry = createRun({ seed: 'coupling-foundry-pressured' });
+  pressuredFoundry.integrity = 8;
+  pressuredFoundry.resources.alloy = 3;
+  pressuredFoundry.modules.push({ id: 'foundry', slot: 4, level: 1, assignedCrew: null });
+  pressuredFoundry.crew.find((crew) => crew.id === 'sable')!.strain = 4;
+  pressuredFoundry = applyCommand(pressuredFoundry, { type: 'select_route', instanceId: pressuredFoundry.routeOffers[0]!.instanceId }).state;
+  pressuredFoundry = applyCommand(pressuredFoundry, { type: 'assign_crew', crewId: 'mara', slot: 0 }).state;
+  pressuredFoundry = applyCommand(pressuredFoundry, { type: 'assign_crew', crewId: 'orin', slot: 2 }).state;
+  pressuredFoundry = applyCommand(pressuredFoundry, { type: 'assign_crew', crewId: 'sable', slot: 4 }).state;
+  const pressuredFoundryForecast = forecastRoomAssignment(pressuredFoundry, 4, 'sable');
+  assert.equal(pressuredFoundryForecast.integrityRepair, 2);
+  assert.equal(pressuredFoundryForecast.alloyCost, 1);
+  assert.equal(pressuredFoundryForecast.resources.alloy, undefined);
+  assert.ok(pressuredFoundryForecast.conditions.some((line) => line.includes('suppressed')));
+  const pressuredFoundryRoute = selectGameView(pressuredFoundry).routes.find((route) => route.instanceId === pressuredFoundry.selectedRoute)!.forecast;
+  const pressuredFoundryResolved = applyCommand(pressuredFoundry, { type: 'resolve_shift' }).state;
+  assert.equal(pressuredFoundryResolved.resources.alloy, pressuredFoundry.resources.alloy - 1 + (pressuredFoundryRoute.rewards.alloy ?? 0));
+
+  // 2. Infirmary adjacent to Ward Array (slot 5): +1 protection when strain < 4, reflected in route damage forecast & resolution
+  let infirmaryState = createRun({ seed: 'coupling-infirmary' });
+  infirmaryState.modules.push({ id: 'infirmary', slot: 5, level: 1, assignedCrew: null });
+  infirmaryState.routeOffers[0]!.routeId = 'vein_cinder_marrow';
+  infirmaryState.routeOffers[0]!.hiddenComplication = null;
+  infirmaryState = applyCommand(infirmaryState, { type: 'select_route', instanceId: infirmaryState.routeOffers[0]!.instanceId }).state;
+  infirmaryState = applyCommand(infirmaryState, { type: 'assign_crew', crewId: 'tamsin', slot: 0 }).state;
+  infirmaryState = applyCommand(infirmaryState, { type: 'assign_crew', crewId: 'sable', slot: 1 }).state;
+  infirmaryState = applyCommand(infirmaryState, { type: 'assign_crew', crewId: 'mara', slot: 5 }).state;
+  const infirmaryForecast = forecastRoomAssignment(infirmaryState, 5, 'mara');
+  assert.equal(infirmaryForecast.allCrewStrain, -1);
+  assert.equal(infirmaryForecast.protection, 1);
+  assert.ok(infirmaryForecast.conditions.some((line) => line.startsWith('WARD LINK:')));
+  const infirmaryRouteForecast = selectGameView(infirmaryState).routes[0]!.forecast;
+  assert.equal(infirmaryRouteForecast.hullDamageMax, 2); // hazard 3 - 1 infirmary ward link
+  const infirmaryResolved = applyCommand(infirmaryState, { type: 'resolve_shift' }).state;
+  assert.equal(infirmaryResolved.integrity, infirmaryRouteForecast.integrityAfterMin);
+
+  // Pressured Infirmary operator (strain 4) must NOT gain protection even after Infirmary lowers their own strain during resolveRooms
+  let pressuredInfirmary = createRun({ seed: 'coupling-infirmary-pressured' });
+  pressuredInfirmary.modules.push({ id: 'infirmary', slot: 5, level: 1, assignedCrew: null });
+  pressuredInfirmary.crew.find((crew) => crew.id === 'mara')!.strain = 4;
+  pressuredInfirmary.routeOffers[0]!.routeId = 'vein_cinder_marrow';
+  pressuredInfirmary.routeOffers[0]!.hiddenComplication = null;
+  pressuredInfirmary = applyCommand(pressuredInfirmary, { type: 'select_route', instanceId: pressuredInfirmary.routeOffers[0]!.instanceId }).state;
+  pressuredInfirmary = applyCommand(pressuredInfirmary, { type: 'assign_crew', crewId: 'tamsin', slot: 0 }).state;
+  pressuredInfirmary = applyCommand(pressuredInfirmary, { type: 'assign_crew', crewId: 'sable', slot: 1 }).state;
+  pressuredInfirmary = applyCommand(pressuredInfirmary, { type: 'assign_crew', crewId: 'mara', slot: 5 }).state;
+  const pressuredInfForecast = forecastRoomAssignment(pressuredInfirmary, 5, 'mara');
+  assert.equal(pressuredInfForecast.protection, 0);
+  const pressuredInfRoute = selectGameView(pressuredInfirmary).routes[0]!.forecast;
+  assert.equal(pressuredInfRoute.hullDamageMax, 3);
+  const pressuredInfResolved = applyCommand(pressuredInfirmary, { type: 'resolve_shift' }).state;
+  assert.equal(pressuredInfResolved.integrity, pressuredInfRoute.integrityAfterMin);
+
+  // 3. Resonance Chamber adjacent to Ward Array (slot 5): +1 lumen when strain < 4, feeds level-2 decode
+  let resonanceState = createRun({ seed: 'coupling-resonance' });
+  resonanceState.resources.lumen = 0;
+  resonanceState.modules.push({ id: 'resonance_chamber', slot: 5, level: 2, assignedCrew: null });
+  resonanceState.routeOffers[0]!.routeId = 'refuge_ferrymans_rest';
+  resonanceState.routeOffers[0]!.hiddenComplication = null;
+  resonanceState = applyCommand(resonanceState, { type: 'select_route', instanceId: resonanceState.routeOffers[0]!.instanceId }).state;
+  resonanceState = applyCommand(resonanceState, { type: 'assign_crew', crewId: 'mara', slot: 0 }).state;
+  resonanceState = applyCommand(resonanceState, { type: 'assign_crew', crewId: 'orin', slot: 1 }).state;
+  resonanceState = applyCommand(resonanceState, { type: 'assign_crew', crewId: 'sable', slot: 5 }).state;
+  const resonanceForecast = forecastRoomAssignment(resonanceState, 5, 'sable');
+  assert.equal(resonanceForecast.heartNotes, 1); // level 2 + 1 ward link = 3 lumen -> decodes 1 Heart Note
+  assert.equal(resonanceForecast.resources.lumen, 0);
+  assert.ok(resonanceForecast.conditions.some((line) => line.startsWith('WARD LINK:')));
+  const resonanceResolved = applyCommand(resonanceState, { type: 'resolve_shift' }).state;
+  assert.equal(resonanceResolved.heartNotes, 1);
+  assert.equal(resonanceResolved.resources.lumen, 0);
+
+  // Pressured Resonance Chamber operator suppresses +1 lumen, so level 2 from 0 lumen cannot decode yet
+  let pressuredResonance = createRun({ seed: 'coupling-resonance-pressured' });
+  pressuredResonance.resources.lumen = 0;
+  pressuredResonance.modules.push({ id: 'resonance_chamber', slot: 5, level: 2, assignedCrew: null });
+  pressuredResonance.crew.find((crew) => crew.id === 'sable')!.strain = 4;
+  pressuredResonance.routeOffers[0]!.routeId = 'refuge_ferrymans_rest';
+  pressuredResonance.routeOffers[0]!.hiddenComplication = null;
+  pressuredResonance = applyCommand(pressuredResonance, { type: 'select_route', instanceId: pressuredResonance.routeOffers[0]!.instanceId }).state;
+  pressuredResonance = applyCommand(pressuredResonance, { type: 'assign_crew', crewId: 'mara', slot: 0 }).state;
+  pressuredResonance = applyCommand(pressuredResonance, { type: 'assign_crew', crewId: 'orin', slot: 1 }).state;
+  pressuredResonance = applyCommand(pressuredResonance, { type: 'assign_crew', crewId: 'sable', slot: 5 }).state;
+  const pressuredResForecast = forecastRoomAssignment(pressuredResonance, 5, 'sable');
+  assert.equal(pressuredResForecast.heartNotes, 0);
+  assert.equal(pressuredResForecast.resources.lumen, 2);
+  const pressuredResResolved = applyCommand(pressuredResonance, { type: 'resolve_shift' }).state;
+  assert.equal(pressuredResResolved.heartNotes, 0);
+  assert.equal(pressuredResResolved.resources.lumen, 2);
 });

@@ -7,11 +7,13 @@ import {
   LORE,
   MODULES,
   RELICS,
+  activeModuleCouplings,
   applyCommand,
   createLegacyState,
   createRun,
   deserialize,
   deserializeLegacy,
+  forecastModulePlacement,
   forecastRoomAssignment,
   legalCommands,
   recordLegacyRun,
@@ -145,6 +147,15 @@ function roomForecastLabels(forecast: RoomAssignmentForecast): string[] {
   return labels;
 }
 
+function slotCouplingLabels(state: GameState, slot: number, focusModuleId: ModuleId | null, unbuiltIds: readonly ModuleId[]): string[] {
+  const targets = focusModuleId ? [focusModuleId] : unbuiltIds;
+  const labels = new Set<string>();
+  for (const moduleId of targets) {
+    for (const coupling of forecastModulePlacement(state, moduleId, slot).couplings) labels.add(coupling.label);
+  }
+  return [...labels];
+}
+
 function missionRewardLabels(rewards: Partial<Record<keyof typeof RESOURCE_LABELS, number>>, heartNotes: number): string[] {
   const labels = Object.entries(rewards).flatMap(([resource, value]) => {
     if (!value) return [];
@@ -275,14 +286,16 @@ function CrewCard({ crew, selected, assigned, shift, onSelect, onUnassign }: {
   );
 }
 
-function Citadel({ view, selectedCrew, selectedBuildSlot, onRoom, onEmpty }: {
+function Citadel({ view, selectedCrew, selectedBuildSlot, previewBuildModule, onRoom, onEmpty }: {
   view: GameView;
   selectedCrew: CrewId | null;
   selectedBuildSlot: number | null;
+  previewBuildModule: ModuleId | null;
   onRoom: (slot: number) => void;
   onEmpty: (slot: number) => void;
 }) {
   const modulesBySlot = new Map(view.modules.map((module) => [module.slot, module]));
+  const unbuiltIds = MODULES.map((module) => module.id).filter((id) => !view.modules.some((module) => module.id === id));
   return (
     <section className="citadel-panel" aria-labelledby="citadel-title">
       <div className="section-heading">
@@ -294,17 +307,21 @@ function Citadel({ view, selectedCrew, selectedBuildSlot, onRoom, onEmpty }: {
         {Array.from({ length: 9 }, (_, slot) => {
           const module = modulesBySlot.get(slot);
           if (!module) {
+            const slotLinks = view.state.phase === 'development'
+              ? slotCouplingLabels(view.state as GameState, slot, previewBuildModule, unbuiltIds)
+              : [];
             return (
               <button
                 type="button"
                 key={slot}
-                className={`room empty-room ${selectedBuildSlot === slot ? 'is-selected' : ''}`}
+                className={`room empty-room ${selectedBuildSlot === slot ? 'is-selected' : ''} ${slotLinks.length > 0 ? 'has-link' : ''}`}
                 onClick={() => onEmpty(slot)}
                 disabled={view.state.phase !== 'development'}
                 data-testid={`room-${slot}`}
-                aria-label={`Empty chamber ${slot + 1}, ${view.state.phase === 'development' ? 'available for construction' : 'opens during the workshop after shifts two and four'}`}
+                aria-label={`Empty chamber ${slot + 1}, ${view.state.phase === 'development' ? `available for construction${slotLinks.length > 0 ? `, activates ${slotLinks.join(', ')}` : ''}` : 'opens during the workshop after shifts two and four'}`}
               >
                 <span>+</span><small>{view.state.phase === 'development' ? 'BUILD SLOT' : 'SEALED'}</small>
+                {slotLinks.length > 0 && <em className="room-link-tag">{slotLinks.join(' · ')}</em>}
               </button>
             );
           }
@@ -349,6 +366,7 @@ function RoomInspector({ view, slot, onClose }: { view: GameView; slot: number; 
   }, [onClose]);
   if (!module) return null;
   const assigned = view.crew.find((crew) => crew.id === module.assignedCrew);
+  const couplings = activeModuleCouplings(view.state as GameState, slot);
   const neighbors = view.modules.filter((candidate) => {
     const leftRow = Math.floor(slot / 3);
     const rightRow = Math.floor(candidate.slot / 3);
@@ -367,6 +385,7 @@ function RoomInspector({ view, slot, onClose }: { view: GameView; slot: number; 
           <span><b>ADJACENT</b>{neighbors.length > 0 ? neighbors.map((neighbor) => neighbor.name).join(' · ') : 'No working rooms.'}</span>
           <span><b>UPGRADE</b>{module.upgradeCost === null ? 'Maximum level reached.' : `${module.upgradeCost} alloy to reach level ${module.level + 1}.`}</span>
         </div>
+        {couplings.length > 0 && <div className="inspector-output" data-testid="inspector-couplings"><span>ACTIVE LINKS</span>{couplings.map((coupling) => <b key={`${coupling.id}-${coupling.partnerSlot}`}>{coupling.label} · {coupling.effect}</b>)}</div>}
         {module.forecast && <div className="inspector-output"><span>CURRENT OUTPUT</span>{roomForecastLabels(module.forecast).map((label) => <b key={label}>{label}</b>)}{module.forecast.conditions.map((condition) => <em key={condition}>{condition}</em>)}</div>}
         <div className="inspector-rule"><span>ROOM RULE</span><p>{module.assignmentHint}</p></div>
         <div className="specialist-matrix" aria-label={`${module.name} crew effects`}>
@@ -694,10 +713,12 @@ function EventPanel({ view, report, onChoose }: { view: GameView; report: ShiftR
   );
 }
 
-function DevelopmentPanel({ view, slot, onSlot, onBuild, onUpgrade, onRepair, onSkip }: {
+function DevelopmentPanel({ view, slot, previewModule, onSlot, onPreviewModule, onBuild, onUpgrade, onRepair, onSkip }: {
   view: GameView;
   slot: number | null;
+  previewModule: ModuleId | null;
   onSlot: (slot: number) => void;
+  onPreviewModule: (moduleId: ModuleId | null) => void;
   onBuild: (moduleId: ModuleId, slot: number) => void;
   onUpgrade: (slot: number) => void;
   onRepair: () => void;
@@ -705,6 +726,7 @@ function DevelopmentPanel({ view, slot, onSlot, onBuild, onUpgrade, onRepair, on
 }) {
   const builtIds = new Set(view.modules.map((module) => module.id));
   const choiceDefinitions = MODULES.filter((module) => !builtIds.has(module.id));
+  const unbuiltIds = choiceDefinitions.map((module) => module.id);
   const emptySlots = Array.from({ length: 9 }, (_, index) => index).filter((index) => !view.modules.some((module) => module.slot === index));
   const legal = legalCommands(view.state);
   const canBuild = (moduleId: ModuleId, targetSlot: number | null) => targetSlot !== null && legal.some((command) => command.type === 'build_module' && command.moduleId === moduleId && command.slot === targetSlot);
@@ -713,15 +735,15 @@ function DevelopmentPanel({ view, slot, onSlot, onBuild, onUpgrade, onRepair, on
   const repairAmount = Math.min(2, view.maxIntegrity - view.state.integrity);
   const placementEffect = (moduleId: ModuleId) => {
     if (slot === null) return 'Choose a chamber to preview its links.';
-    const neighbors = view.modules.filter((candidate) => {
-      const leftRow = Math.floor(slot / 3);
-      const rightRow = Math.floor(candidate.slot / 3);
-      return Math.abs(leftRow - rightRow) + Math.abs((slot % 3) - (candidate.slot % 3)) === 1;
-    });
-    const effects: string[] = [];
-    if (moduleId !== 'heart_engine' && neighbors.some((neighbor) => neighbor.id === 'heart_engine')) effects.push('HEART LINK · operates 1 level stronger');
-    if (moduleId === 'foundry' && neighbors.some((neighbor) => neighbor.id === 'deep_drill')) effects.push('DRILL LINK · repairs 1 extra hull');
-    return effects.join(' · ') || 'NO LINK BONUS · another chamber may produce more';
+    const { couplings } = forecastModulePlacement(view.state as GameState, moduleId, slot);
+    if (couplings.length === 0) return 'NO LINK BONUS · another chamber may produce more';
+    return couplings.map((coupling) => {
+      if (coupling.appliesTo === 'adjacent') {
+        const target = MODULES.find((candidate) => candidate.id === coupling.targetModuleId)?.name ?? coupling.targetModuleId;
+        return `${coupling.label} (${target}) · ${coupling.effect}`;
+      }
+      return `${coupling.label} · ${coupling.effect}`;
+    }).join(' · ');
   };
   return (
     <section className="development-panel" aria-labelledby="development-title" data-testid="development-panel">
@@ -729,12 +751,31 @@ function DevelopmentPanel({ view, slot, onSlot, onBuild, onUpgrade, onRepair, on
       <h2 id="development-title">Change Orison’s body</h2>
       <p>Orison carries a nine-chamber body. Build machinery in an open chamber, improve a working room, or plate the hull. One project can be completed before the next shift.</p>
       <div className="workshop-state"><span>AVAILABLE ALLOY</span><b>{view.state.resources.alloy}</b><small>{slot === null ? 'Choose an open chamber.' : `Chamber ${slot + 1} selected for construction.`}</small></div>
-      <div className="slot-picker" aria-label="Empty chamber selection">
-        {emptySlots.map((emptySlot) => (
-          <button type="button" key={emptySlot} onClick={() => onSlot(emptySlot)} className={slot === emptySlot ? 'is-selected' : ''}>
-            <span>CHAMBER</span><b>{String(emptySlot + 1).padStart(2, '0')}</b>
+      {choiceDefinitions.length > 0 && <div className="link-preview-bar" role="group" aria-label="Preview chamber links on grid">
+        <button type="button" className={previewModule === null ? 'is-selected' : ''} aria-pressed={previewModule === null} onClick={() => onPreviewModule(null)}>ALL LINKS</button>
+        {choiceDefinitions.map((module) => (
+          <button
+            type="button"
+            key={module.id}
+            className={previewModule === module.id ? 'is-selected' : ''}
+            aria-pressed={previewModule === module.id}
+            data-testid={`preview-${module.id}`}
+            onClick={() => onPreviewModule(previewModule === module.id ? null : module.id)}
+          >
+            {module.name}
           </button>
         ))}
+      </div>}
+      <div className="slot-picker" aria-label="Empty chamber selection">
+        {emptySlots.map((emptySlot) => {
+          const slotLinks = slotCouplingLabels(view.state as GameState, emptySlot, previewModule, unbuiltIds);
+          return (
+            <button type="button" key={emptySlot} onClick={() => onSlot(emptySlot)} className={`${slot === emptySlot ? 'is-selected' : ''} ${slotLinks.length > 0 ? 'has-link' : ''}`}>
+              <span>CHAMBER</span><b>{String(emptySlot + 1).padStart(2, '0')}</b>
+              {slotLinks.length > 0 && <em>{slotLinks[0]}</em>}
+            </button>
+          );
+        })}
       </div>
       <div className="workshop-section-heading"><span>NEW CONSTRUCTION</span><b>Choose one room for chamber {slot === null ? '—' : slot + 1}</b></div>
       <div className="module-choices">
@@ -742,7 +783,7 @@ function DevelopmentPanel({ view, slot, onSlot, onBuild, onUpgrade, onRepair, on
           const missingAlloy = Math.max(0, module.buildCost - view.state.resources.alloy);
           const legalBuild = canBuild(module.id, slot);
           const action = slot === null ? 'CHOOSE CHAMBER' : missingAlloy > 0 ? `NEED ${missingAlloy} MORE ALLOY` : `BUILD IN CHAMBER ${slot + 1}`;
-          return <article className={`module-choice ${legalBuild ? 'is-affordable' : ''}`} key={module.id} data-module={module.id}>
+          return <article className={`module-choice ${legalBuild ? 'is-affordable' : ''} ${previewModule === module.id ? 'is-previewed' : ''}`} key={module.id} data-module={module.id}>
             <span className="room module-blueprint" data-module={module.id} aria-hidden="true"><span className="room-machine"><i /><i /><i /><b>{MODULE_MARKS[module.id]}</b></span></span>
             <div><strong>{module.name}</strong><p>{module.description}</p><em>{module.assignmentHint}</em><span className="placement-effect" data-testid={`placement-${module.id}`}>{placementEffect(module.id)}</span><small>COST · {module.buildCost} ALLOY</small></div>
             <button type="button" onClick={() => slot !== null && onBuild(module.id, slot)} disabled={!legalBuild} data-testid={`build-${module.id}`}>
@@ -1297,6 +1338,7 @@ export function GameApp() {
   const [view, setView] = useState<GameView | null>(null);
   const [selectedCrew, setSelectedCrew] = useState<CrewId | null>(null);
   const [selectedBuildSlot, setSelectedBuildSlot] = useState<number | null>(null);
+  const [previewBuildModule, setPreviewBuildModule] = useState<ModuleId | null>(null);
   const [inspectedRoomSlot, setInspectedRoomSlot] = useState<number | null>(null);
   const [selectedRelic, setSelectedRelic] = useState<RelicId | null>(null);
   const [selectedRunMode, setSelectedRunMode] = useState<RunMode>('standard');
@@ -1378,6 +1420,7 @@ export function GameApp() {
     setView(selectGameView(state));
     setSelectedCrew(null);
     setSelectedBuildSlot(null);
+    setPreviewBuildModule(null);
     setInspectedRoomSlot(null);
     setFeedback([]);
     setShiftReport(null);
@@ -1498,7 +1541,10 @@ export function GameApp() {
       if (command.type === 'select_route') choirAudio.playCue('select');
       if (command.type === 'assign_crew' || command.type === 'assign_route_leader' || command.type === 'unassign_crew') choirAudio.playCue('assign');
       if (command.type === 'assign_crew' || command.type === 'assign_route_leader' || command.type === 'unassign_crew') setSelectedCrew(null);
-      if (command.type === 'build_module' || command.type === 'upgrade_module' || command.type === 'repair_citadel' || command.type === 'skip_development') setSelectedBuildSlot(null);
+      if (command.type === 'build_module' || command.type === 'upgrade_module' || command.type === 'repair_citadel' || command.type === 'skip_development') {
+        setSelectedBuildSlot(null);
+        setPreviewBuildModule(null);
+      }
       setNotice(null);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Orison rejected that command.');
@@ -1533,10 +1579,14 @@ export function GameApp() {
     return assigned;
   }, [view]);
   useEffect(() => {
-    if (view?.state.phase !== 'development') return;
+    if (view?.state.phase !== 'development') {
+      setPreviewBuildModule(null);
+      return;
+    }
     const emptySlots = Array.from({ length: 9 }, (_, slot) => slot).filter((slot) => !view.modules.some((module) => module.slot === slot));
     if (selectedBuildSlot === null || !emptySlots.includes(selectedBuildSlot)) setSelectedBuildSlot(emptySlots[0] ?? null);
-  }, [selectedBuildSlot, view]);
+    if (previewBuildModule && view.modules.some((module) => module.id === previewBuildModule)) setPreviewBuildModule(null);
+  }, [previewBuildModule, selectedBuildSlot, view]);
   const openMenuPage = (next: Surface) => { setReturnSurface(surface); setSurface(next); resetDocumentScroll(); };
   const goBack = () => setSurface(returnSurface === 'game' && !view ? 'title' : returnSurface);
   const prepareLoadout = (runSeed = seed, runMode: RunMode = 'standard') => {
@@ -1572,6 +1622,7 @@ export function GameApp() {
     setChartStatus(null);
     setSelectedCrew(null);
     setSelectedBuildSlot(null);
+    setPreviewBuildModule(null);
     setInspectedRoomSlot(null);
     recordedCompletion.current = null;
     if (restored.run) {
@@ -1638,12 +1689,12 @@ export function GameApp() {
       {inspectedRoomSlot !== null && <RoomInspector view={view} slot={inspectedRoomSlot} onClose={() => setInspectedRoomSlot(null)} />}
       <main className="game-shell">
         <h1 className="sr-only">Lode Choir expedition</h1>
-        <Citadel view={view} selectedCrew={selectedCrew} selectedBuildSlot={selectedBuildSlot} onRoom={onRoom} onEmpty={setSelectedBuildSlot} />
+        <Citadel view={view} selectedCrew={selectedCrew} selectedBuildSlot={selectedBuildSlot} previewBuildModule={previewBuildModule} onRoom={onRoom} onEmpty={setSelectedBuildSlot} />
         <aside className="command-deck">
           {decisionReport && view.state.phase !== 'event' && view.state.phase !== 'complete' && <DecisionEcho view={view} report={decisionReport} />}
           {view.state.phase === 'planning' && <RoutePanel view={view} chartStatus={chartStatus} onSelect={(instanceId) => dispatch({ type: 'select_route', instanceId })} onReserve={(instanceId) => dispatch({ type: 'reserve_route', instanceId })} onClearReservation={() => dispatch({ type: 'clear_route_reservation' })} onAssign={(crewId, slot) => dispatch({ type: 'assign_crew', crewId, slot })} onUnassign={(crewId) => dispatch({ type: 'unassign_crew', crewId })} onLeader={(crewId) => dispatch({ type: 'assign_route_leader', crewId })} onUnassignLeader={(crewId) => dispatch({ type: 'unassign_crew', crewId })} onResolve={() => dispatch({ type: 'resolve_shift' })} />}
           {view.state.phase === 'event' && <EventPanel view={view} report={shiftReport} onChoose={(choiceIndex) => dispatch({ type: 'choose_event', choiceIndex })} />}
-          {view.state.phase === 'development' && <DevelopmentPanel view={view} slot={selectedBuildSlot} onSlot={setSelectedBuildSlot} onBuild={(moduleId, slot) => dispatch({ type: 'build_module', moduleId, slot })} onUpgrade={(slot) => dispatch({ type: 'upgrade_module', slot })} onRepair={() => dispatch({ type: 'repair_citadel' })} onSkip={() => dispatch({ type: 'skip_development' })} />}
+          {view.state.phase === 'development' && <DevelopmentPanel view={view} slot={selectedBuildSlot} previewModule={previewBuildModule} onSlot={setSelectedBuildSlot} onPreviewModule={setPreviewBuildModule} onBuild={(moduleId, slot) => dispatch({ type: 'build_module', moduleId, slot })} onUpgrade={(slot) => dispatch({ type: 'upgrade_module', slot })} onRepair={() => dispatch({ type: 'repair_citadel' })} onSkip={() => dispatch({ type: 'skip_development' })} />}
           {view.state.phase === 'finale' && <FinalePanel view={view} onChoose={(endingId) => dispatch({ type: 'choose_ending', endingId })} />}
           {view.state.phase === 'complete' && <CompletionPanel view={view} onNewRun={() => prepareLoadout(makeSeed())} onChronicle={() => openMenuPage('chronicle')} />}
         </aside>

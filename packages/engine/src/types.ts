@@ -94,6 +94,25 @@ export interface RoomAssignmentForecast {
   conditions: readonly string[];
 }
 
+export type ModuleCouplingId = 'heart_link' | 'drill_link' | 'ward_infirmary_link' | 'ward_resonance_link';
+
+export interface ModuleCoupling {
+  id: ModuleCouplingId;
+  label: string;
+  effect: string;
+  targetModuleId: ModuleId;
+  targetSlot: number;
+  partnerModuleId: ModuleId;
+  partnerSlot: number;
+  appliesTo: 'placed' | 'adjacent';
+}
+
+export interface ModulePlacementForecast {
+  moduleId: ModuleId;
+  slot: number;
+  couplings: readonly ModuleCoupling[];
+}
+
 export interface EventChoice {
   label: string;
   consequence: string;
