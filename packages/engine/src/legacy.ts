@@ -1,4 +1,10 @@
 import { ENDINGS, LORE, MODULES, ROUTES, STORY_EVENTS } from './data/content.ts';
+import {
+  echoShardsForRun,
+  getEchoRequisition,
+  getRunRequisition,
+  normalizeEchoRequisitionId,
+} from './requisitions.ts';
 import type { Command, CrewId, EndingId, GameState, LegacyState, ModuleId, RelicId, RunCrewRecord, RunRecord } from './types.ts';
 
 export const MAX_ARCHIVED_COMMAND_TRACE = 512;
@@ -152,7 +158,7 @@ export function recordLegacyRun(legacy: LegacyState, run: GameState): LegacyStat
   const next = structuredClone(legacy);
   if (run.status === 'playing') return next;
   next.runsCompleted += 1;
-  next.echoShards += Math.max(1, run.heartNotes);
+  next.echoShards += echoShardsForRun(run);
   if (run.ending && !next.endings.includes(run.ending)) next.endings.push(run.ending);
   const relic = ENDINGS.find((ending) => ending.id === run.ending)?.unlockRelicId;
   if (relic && !next.relics.includes(relic)) next.relics.push(relic);
@@ -161,6 +167,7 @@ export function recordLegacyRun(legacy: LegacyState, run: GameState): LegacyStat
     if (unlockTags.has(lore.unlockTag) && !next.lore.includes(lore.id)) next.lore.push(lore.id);
   }
   const archivedTrace = normalizeCommandTrace(run.commandTrace);
+  const requisition = getEchoRequisition(getRunRequisition(run));
   next.records.unshift({
     seed: run.seed,
     runMode: run.runMode,
@@ -183,6 +190,7 @@ export function recordLegacyRun(legacy: LegacyState, run: GameState): LegacyStat
       scarred: Boolean(crew.scar),
       signatureUnlocked: crew.signatureUnlocked,
     })),
+    ...(requisition ? { requisitionId: requisition.id, echoShardsSpent: requisition.cost } : {}),
     ...(archivedTrace ? { commandTrace: archivedTrace } : {}),
   });
   next.records = next.records.slice(0, 12);
@@ -222,6 +230,13 @@ function normalizeRecords(values: readonly unknown[]): RunRecord[] {
       ? null
       : validEndings.has(record.ending) ? record.ending : null;
     const commandTrace = normalizeCommandTrace(record.commandTrace);
+    const requisitionId = normalizeEchoRequisitionId(record.requisitionId);
+    const requisition = getEchoRequisition(requisitionId);
+    const echoShardsSpent = requisition
+      ? (typeof record.echoShardsSpent === 'number' && Number.isInteger(record.echoShardsSpent) && record.echoShardsSpent > 0
+        ? record.echoShardsSpent
+        : requisition.cost)
+      : undefined;
     return [{
       seed: record.seed,
       runMode,
@@ -238,6 +253,7 @@ function normalizeRecords(values: readonly unknown[]): RunRecord[] {
       scars: Math.max(0, Math.round(record.scars ?? 0)),
       fulfilledVows: Math.max(0, Math.round(record.fulfilledVows ?? 0)),
       crew: normalizeCrew(record.crew),
+      ...(requisition ? { requisitionId: requisition.id, echoShardsSpent: echoShardsSpent! } : {}),
       ...(commandTrace ? { commandTrace } : {}),
     }];
   }).slice(0, 12);
@@ -263,7 +279,7 @@ export function deserializeLegacy(serialized: string): LegacyState {
   return {
     version: 4,
     runsCompleted: Math.max(0, legacy.runsCompleted),
-    echoShards: Math.max(0, legacy.echoShards),
+    echoShards: Math.max(0, Math.floor(legacy.echoShards)),
     endings: [...new Set(legacy.endings.filter((ending): ending is EndingId => typeof ending === 'string' && validEndings.has(ending as EndingId)))],
     lore: normalizeLore(legacy.lore, legacy.runsCompleted),
     relics: [...new Set(legacy.relics

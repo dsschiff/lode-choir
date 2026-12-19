@@ -1,5 +1,6 @@
 import { CREW, ENDINGS, MODULES } from './data/content.ts';
-import { applyCommand, createRun, selectGameView } from './engine.ts';
+import { applyCommand, selectGameView } from './engine.ts';
+import { createRequisitionedRun } from './requisitions.ts';
 import type {
   ContractMedal,
   CrewId,
@@ -48,10 +49,11 @@ function applyShiftEndSnapshot(entry: ReplayShiftSummary, state: GameState): voi
 export function summarizeReplayShifts(record: RunRecord): ReplayShiftSummary[] | null {
   if (!record.commandTrace || record.commandTrace.length === 0) return null;
   try {
-    let state = createRun({
+    let state = createRequisitionedRun({
       seed: record.seed,
       runMode: record.runMode,
       ...(record.startingRelic ? { relicId: record.startingRelic } : {}),
+      ...(record.requisitionId ? { requisitionId: record.requisitionId } : {}),
     });
 
     const shifts: ReplayShiftSummary[] = [];
@@ -224,7 +226,8 @@ export function evaluateMoonContract(
     record.scoreVersion === 2
     && record.seed === contract.seed
     && record.runMode === contract.runMode
-    && record.startingRelic === contract.startingRelic,
+    && record.startingRelic === contract.startingRelic
+    && !record.requisitionId,
   );
   if (matching.length === 0) {
     return { contractId: contract.id, attempts: 0, bestScore: null, medal: null };

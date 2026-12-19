@@ -2,6 +2,7 @@
 
 import {
   CREW,
+  ECHO_REQUISITIONS,
   ENDINGS as ENDING_CONTENT,
   HEART_NOTE_PHRASES,
   LORE,
@@ -9,22 +10,29 @@ import {
   MOON_CONTRACTS,
   RELICS,
   applyCommand,
+  canAffordRequisition,
   createLegacyState,
-  createRun,
+  createRequisitionedRun,
   deserialize,
   deserializeLegacy,
+  echoShardsForRun,
   evaluateMoonContract,
   forecastRoomAssignment,
+  getEchoRequisition,
+  getRunRequisition,
   legalCommands,
   recordLegacyRun,
+  refundEchoShardsForRequisition,
   scoreBreakdown,
   scoreRun,
   selectGameView,
   serialize,
   serializeLegacy,
+  spendEchoShardsForRequisition,
   summarizeReplayShifts,
   type Command,
   type CrewId,
+  type EchoRequisitionId,
   type EndingId,
   type EngineEvent,
   type EventChoice,
@@ -50,7 +58,7 @@ const BUILD_SHA = process.env.NEXT_PUBLIC_GIT_SHA?.slice(0, 7);
 
 type Surface = 'title' | 'loadout' | 'prologue' | 'game' | 'pause' | 'manual' | 'chronicle' | 'settings' | 'credits';
 type Settings = { muted: boolean; highContrast: boolean; reducedMotion: boolean; volume: number };
-type SavePreview = { seed: string; shift: number; relicName: string | null; runMode: RunMode };
+type SavePreview = { seed: string; shift: number; relicName: string | null; warrantName: string | null; runMode: RunMode };
 type ProgressBackup = { game: 'lode-choir-backup'; version: 1; autosave: string | null; legacy: string; settings: Settings };
 type ShiftReport = { shift: number; events: EngineEvent[]; resources: GameState['resources']; integrity: number; heartNotes: number };
 type DecisionReport = { shift: number; label?: string; title: string; speaker: CrewId | 'orison'; choice: string; consequence: string; aftermath?: string };
@@ -164,7 +172,7 @@ declare global {
     __LODE_CHOIR__?: {
       getState: () => GameState | null;
       command: (command: Command) => void;
-      newRun: (seed: string, relicId?: RelicId, runMode?: RunMode) => void;
+      newRun: (seed: string, relicId?: RelicId, runMode?: RunMode, showPrologue?: boolean, requisitionId?: EchoRequisitionId | null) => void;
       refresh: () => void;
     };
   }
@@ -504,6 +512,7 @@ function RoutePanel({ view, chartStatus, onSelect, onReserve, onClearReservation
   const staffingReady = staffedRooms === requiredRooms;
   const firstUnstaffed = view.modules.find((module) => !module.assignedCrew);
   const carriedRelic = view.state.startingRelic ? RELICS.find((relic) => relic.id === view.state.startingRelic) : null;
+  const activeWarrant = getEchoRequisition(getRunRequisition(view.state));
   const handleMissionAction = () => {
     if (!missionReady) {
       document.getElementById('mission-options')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -527,6 +536,7 @@ function RoutePanel({ view, chartStatus, onSelect, onReserve, onClearReservation
       <p className="objective">{view.objective}</p>
       <p className="shift-brief"><span>WHAT IS HAPPENING</span>{SHIFT_BRIEFINGS[view.state.shift]}</p>
       {carriedRelic && <details className="run-relic"><summary>RELIC // {carriedRelic.name}</summary><p>{carriedRelic.startingEffect}</p></details>}
+      {activeWarrant && <details className="run-relic" data-testid="run-warrant"><summary>WARRANT // {activeWarrant.name} (−{activeWarrant.cost} SHARDS)</summary><p>{activeWarrant.startingEffect}</p></details>}
       <div className="planner-step-heading"><span>1</span><div><strong>Choose a mission</strong>{view.state.shift === 1 && <small>Compare the reward with the hull, ration, and strain forecast.</small>}</div><b>{missionReady ? 'SELECTED' : 'REQUIRED'}</b></div>
       <div className="route-list" id="mission-options">
         {view.routes.map((route, index) => {
@@ -823,6 +833,8 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 function CompletionPanel({ view, onNewRun, onChronicle }: { view: GameView; onNewRun: () => void; onChronicle: () => void }) {
   const won = view.state.status === 'won';
   const modeLabel = view.state.runMode === 'black_descent' ? 'BLACK DESCENT · 1.25×' : 'STANDARD DESCENT · 1×';
+  const activeWarrant = getEchoRequisition(getRunRequisition(view.state));
+  const earnedShards = echoShardsForRun(view.state);
   const score = scoreBreakdown(view.state as GameState);
   const [reportCopied, setReportCopied] = useState(false);
   const scoreLines = [
@@ -840,9 +852,10 @@ function CompletionPanel({ view, onNewRun, onChronicle }: { view: GameView; onNe
     const outcome = won ? ENDINGS[view.state.ending ?? 'harmonize'].title : 'Orison went dark';
     const report = [
       `LODE CHOIR // ${won ? 'CONCORDANT' : 'SILENCED'}`,
-      `${outcome} · ${modeLabel}`,
+      `${outcome} · ${modeLabel}${activeWarrant ? ` · PROVISIONED (${activeWarrant.name})` : ''}`,
       `Seed: ${view.state.seed}`,
       `Score: ${score.total} · Shift: ${view.state.shift}/7 · Notes: ${view.state.heartNotes}/3 · Hull: ${view.state.integrity}`,
+      ...(activeWarrant ? [`Warrant: ${activeWarrant.name} (−${activeWarrant.cost} Echo Shards)`] : []),
       ...(view.state.heartNotes > 0 ? [`Signal: ${HEART_NOTE_PHRASES.slice(0, view.state.heartNotes).join(' / ')}`] : []),
       `Replay this signal: ${buildChallengeUrl(view.state.seed, view.state.runMode)}`,
     ].join('\n');
@@ -852,7 +865,7 @@ function CompletionPanel({ view, onNewRun, onChronicle }: { view: GameView; onNe
   };
   return (
     <section className={`completion-panel ${won ? 'is-victory' : 'is-loss'}`} data-testid="completion-panel">
-      <span className="kicker">RUN // {won ? 'CONCORDANT' : 'SILENCED'} // {modeLabel}</span>
+      <span className="kicker">RUN // {won ? 'CONCORDANT' : 'SILENCED'} // {modeLabel}{activeWarrant ? ` // PROVISIONED (${activeWarrant.name.toUpperCase()})` : ''}</span>
       <ToneMark active={won} />
       <h2 ref={heading} tabIndex={-1}>{won ? ENDINGS[view.state.ending ?? 'harmonize'].title : 'Orison goes dark.'}</h2>
       {won && view.endingNarrative ? <div className="ending-story" data-testid="ending-story">
@@ -872,7 +885,7 @@ function CompletionPanel({ view, onNewRun, onChronicle }: { view: GameView; onNe
         {HEART_NOTE_PHRASES.slice(0, view.state.heartNotes).map((phrase, index) => <span key={phrase}><b>RECOVERED NOTE {index + 1}</b>“{phrase}”</span>)}
       </div>}
       <div className="completion-stats">
-        <span><b>{scoreRun(view.state as GameState)}</b> echo score</span><span><b>{view.state.shift}</b> shifts</span><span><b>{view.state.heartNotes}</b> Heart Notes</span><span><b>{view.state.integrity}</b> integrity</span>
+        <span><b>{scoreRun(view.state as GameState)}</b> echo score</span><span><b>+{earnedShards}</b> echo shard{earnedShards === 1 ? '' : 's'}</span><span><b>{view.state.shift}</b> shifts</span><span><b>{view.state.heartNotes}</b> Heart Notes</span><span><b>{view.state.integrity}</b> integrity</span>
       </div>
       <details className="score-breakdown">
         <summary>Inspect score ledger <span>{score.base} base{score.multiplier > 1 ? ` × ${score.multiplier}` : ''}</span></summary>
@@ -903,6 +916,7 @@ function ReplayDossierModal({ record, shifts, onClose }: {
   }, [onClose]);
   const outcome = record.outcome === 'won' && record.ending ? ENDINGS[record.ending].title : 'Orison went dark';
   const relic = record.startingRelic ? RELICS.find((candidate) => candidate.id === record.startingRelic) : null;
+  const warrant = record.requisitionId ? getEchoRequisition(record.requisitionId) : null;
   const copyLink = async () => {
     const copied = await copyTextToClipboard(buildChallengeUrl(record.seed, record.runMode));
     setLinkCopied(copied);
@@ -915,7 +929,7 @@ function ReplayDossierModal({ record, shifts, onClose }: {
         <span className="kicker">SHIFT-BY-SHIFT EXPEDITION DOSSIER</span>
         <h2 id="dossier-title">{outcome}</h2>
         <p>
-          {record.outcome === 'won' ? 'CONCORDANT' : 'SILENCED'} · {record.runMode === 'black_descent' ? 'BLACK DESCENT' : 'STANDARD'} · SEED {record.seed} · SCORE {record.score}{relic ? ` · ${relic.name}` : ''}
+          {record.outcome === 'won' ? 'CONCORDANT' : 'SILENCED'} · {record.runMode === 'black_descent' ? 'BLACK DESCENT' : 'STANDARD'} · SEED {record.seed} · SCORE {record.score}{relic ? ` · ${relic.name}` : ''}{warrant ? ` · PROVISIONED: ${warrant.name} (−${record.echoShardsSpent ?? warrant.cost} SHARDS)` : ''}
         </p>
         <button type="button" className="dossier-copy" onClick={copyLink} data-testid="copy-challenge-link">
           {linkCopied ? 'CHALLENGE LINK COPIED' : 'COPY SEEDED CHALLENGE LINK'}
@@ -947,8 +961,8 @@ function ReplayDossierModal({ record, shifts, onClose }: {
 function Chronicle({ legacy, onRetry, onBack }: { legacy: LegacyState; onRetry: (record: RunRecord) => void; onBack: () => void }) {
   const [activeDossierIndex, setActiveDossierIndex] = useState<number | null>(null);
   const replayDossiers = useMemo(() => legacy.records.map((record) => summarizeReplayShifts(record)), [legacy.records]);
-  const standardScores = legacy.records.filter((record) => record.runMode === 'standard' && record.scoreVersion === 2).map((record) => record.score);
-  const blackScores = legacy.records.filter((record) => record.runMode === 'black_descent' && record.scoreVersion === 2).map((record) => record.score);
+  const standardScores = legacy.records.filter((record) => record.runMode === 'standard' && record.scoreVersion === 2 && !record.requisitionId).map((record) => record.score);
+  const blackScores = legacy.records.filter((record) => record.runMode === 'black_descent' && record.scoreVersion === 2 && !record.requisitionId).map((record) => record.score);
   const crewEchoes = CREW.map((definition) => {
     const records = legacy.records.flatMap((record) => record.crew).filter((crew) => crew.id === definition.id);
     return {
@@ -965,11 +979,13 @@ function Chronicle({ legacy, onRetry, onBack }: { legacy: LegacyState; onRetry: 
     <MenuPage eyebrow="EXPEDITION ARCHIVE" title="The Chronicle" onBack={onBack}>
       <div className="chronicle-summary">
         <span><b>{legacy.runsCompleted}</b> expeditions</span>
+        <span data-testid="chronicle-shards"><b>{legacy.echoShards}</b> echo shards</span>
         <span><b>{standardScores.length ? Math.max(...standardScores) : '—'}</b> best standard</span>
         <span><b>{blackScores.length ? Math.max(...blackScores) : '—'}</b> best Black Descent</span>
         <span><b>{legacy.endings.length}/3</b> recorded endings</span>
         <span><b>{legacy.lore.length}/{LORE.length}</b> lore fragments</span>
       </div>
+      <p className="loadout-intro">Each completed expedition yields 1 Echo Shard minimum, or 1 per Heart Note. Spend shards on single-run warrants during setup; provisioned runs do not set pure best scores or Moon Contract medals.</p>
       <h2>Crew echoes</h2>
       <div className="chronicle-crew" data-testid="chronicle-crew">
         {crewEchoes.map(({ definition, vows, signatures, scars, trust }) => <article key={definition.id}>
@@ -980,12 +996,13 @@ function Chronicle({ legacy, onRetry, onBack }: { legacy: LegacyState; onRetry: 
       <h2>Recent expeditions</h2>
       {legacy.records.length ? <ol className="run-history">{legacy.records.map((record, index) => {
         const relic = record.startingRelic ? RELICS.find((candidate) => candidate.id === record.startingRelic) : null;
+        const warrant = record.requisitionId ? getEchoRequisition(record.requisitionId) : null;
         const outcome = record.outcome === 'won' && record.ending ? ENDINGS[record.ending].title : 'Orison went dark';
         const shifts = replayDossiers[index];
         return <li key={`${record.seed}-${index}`}>
-          <span className={record.outcome === 'won' ? 'is-win' : 'is-loss'}>{record.outcome === 'won' ? 'CONCORDANT' : 'SILENCED'} · {record.runMode === 'black_descent' ? 'BLACK DESCENT' : 'STANDARD'}</span>
+          <span className={record.outcome === 'won' ? 'is-win' : 'is-loss'}>{record.outcome === 'won' ? 'CONCORDANT' : 'SILENCED'} · {record.runMode === 'black_descent' ? 'BLACK DESCENT' : 'STANDARD'}{warrant ? ' · PROVISIONED' : ''}</span>
           <strong>{outcome}</strong><b>{record.score}</b>
-          <small>{record.seed} · SHIFT {record.shift}/7 · {record.heartNotes} NOTES · {record.scars} SCARS · {record.fulfilledVows} VOWS{relic ? ` · ${relic.name}` : ''}{record.scoreVersion === 1 ? ' · ARCHIVED FORMULA' : record.runMode === 'black_descent' ? ` · BASE ${record.baseScore} × ${record.scoreMultiplier}` : ''}</small>
+          <small>{record.seed} · SHIFT {record.shift}/7 · {record.heartNotes} NOTES · {record.scars} SCARS · {record.fulfilledVows} VOWS{relic ? ` · ${relic.name}` : ''}{warrant ? ` · ${warrant.name} (−${record.echoShardsSpent ?? warrant.cost} SHARDS)` : ''}{record.scoreVersion === 1 ? ' · ARCHIVED FORMULA' : record.runMode === 'black_descent' ? ` · BASE ${record.baseScore} × ${record.scoreMultiplier}` : ''}</small>
           {record.crew.length > 0 && <div className="run-crew-line">{record.crew.map((crew) => {
             const definition = CREW.find((candidate) => candidate.id === crew.id)!;
             return <span key={crew.id}><img src={`${BASE_PATH}/art/crew-${crew.id}.webp`} width="384" height="384" alt="" /><b>{definition.name}</b><small>VOW {crew.vowProgress}/3 · TRUST {crew.loyalty}{crew.signatureUnlocked ? ' · SIGNATURE' : ''}{crew.scarred ? ' · SCAR' : ''}</small></span>;
@@ -1154,6 +1171,7 @@ function resetDocumentScroll(): void {
 }
 
 function ProloguePage({ view, onEnter, onAbort }: { view: GameView; onEnter: () => void; onAbort: () => void }) {
+  const activeWarrant = getEchoRequisition(getRunRequisition(view.state));
   return (
     <main className="prologue-screen" data-testid="prologue-screen">
       <section className="prologue-art" aria-label="Orison crossing the moon Vesper">
@@ -1178,7 +1196,7 @@ function ProloguePage({ view, onEnter, onAbort }: { view: GameView; onEnter: () 
             return <article key={id}><img src={`${BASE_PATH}/art/crew-${id}.webp`} alt="" /><span><strong>{crew.name}</strong><small>{crew.role}</small><p>{stake}</p></span></article>;
           })}
         </div>
-        <button type="button" className="primary-action prologue-enter" onClick={onEnter} data-testid="enter-orison"><span>Seed {view.state.seed} · {view.state.runMode === 'black_descent' ? 'Black Descent' : 'Standard Descent'}</span><b>ENTER ORISON</b></button>
+        <button type="button" className="primary-action prologue-enter" onClick={onEnter} data-testid="enter-orison"><span>Seed {view.state.seed} · {view.state.runMode === 'black_descent' ? 'Black Descent' : 'Standard Descent'}{activeWarrant ? ` · ${activeWarrant.name}` : ''}</span><b>ENTER ORISON</b></button>
       </section>
     </main>
   );
@@ -1195,7 +1213,7 @@ function ManualPage({ onBack }: { onBack: () => void }) {
         <article><span>05 // SUPPLIES</span><h2>Know what each store buys</h2><p>Provisions pay for every mission and optional leader. Alloy builds, upgrades, and repairs Orison. Lumen holds a declined mission for next shift and powers the Resonance Chamber.</p></article>
         <article><span>06 // COSTS</span><h2>Watch hull and strain</h2><p>Every mission costs one provision. At four strain, pressure suppresses that crew member’s extra room-output bonus. Six strain causes a scar and makes them unavailable for the next shift.</p></article>
         <article><span>07 // WORKSHOP</span><h2>Improve Orison</h2><p>After shifts two and four, spend alloy to build in a sealed chamber, upgrade a working room, or repair two hull. You may also save the alloy.</p></article>
-        <article><span>08 // CHRONICLE</span><h2>Keep the results</h2><p>Each ending unlocks one relic. The Chronicle stores your twelve most recent scores and can restart any recorded seed.</p></article>
+        <article><span>08 // CHRONICLE</span><h2>Keep the results</h2><p>Each ending unlocks one relic, and every expedition awards Echo Shards (1 minimum, or 1 per Heart Note) for optional single-run warrants. The Chronicle stores your twelve most recent scores and can restart any recorded seed.</p></article>
         <article><span>09 // BLACK DESCENT</span><h2>Optional hard mode</h2><p>Start with 11 hull, 3 provisions, 4 alloy, and 1 lumen for a 1.25× score. Hidden high-risk faults deal twice their normal damage.</p></article>
       </div>
     </MenuPage>
@@ -1244,19 +1262,28 @@ function ExpeditionMenu({ view, onNavigate, onTitle, onBack }: {
   );
 }
 
-function LoadoutPage({ seed, unlocked, selected, runMode, records, onSelect, onMode, onLaunchContract, onBegin, onBack }: {
+function LoadoutPage({ seed, unlocked, selected, runMode, echoShards, selectedRequisition, records, onSelect, onMode, onRequisition, onLaunchContract, onBegin, onBack }: {
   seed: string;
   unlocked: readonly RelicId[];
   selected: RelicId | null;
   runMode: RunMode;
+  echoShards: number;
+  selectedRequisition: EchoRequisitionId | null;
   records: readonly RunRecord[];
   onSelect: (relicId: RelicId | null) => void;
   onMode: (runMode: RunMode) => void;
+  onRequisition: (requisitionId: EchoRequisitionId | null) => void;
   onLaunchContract: (contract: MoonContract) => void;
   onBegin: () => void;
   onBack: () => void;
 }) {
-  const preview = createRun({ seed, runMode, ...(selected ? { relicId: selected } : {}) });
+  const activeWarrant = getEchoRequisition(selectedRequisition);
+  const preview = createRequisitionedRun({
+    seed,
+    runMode,
+    ...(selected ? { relicId: selected } : {}),
+    ...(selectedRequisition ? { requisitionId: selectedRequisition } : {}),
+  });
   const previewParts = [
     `${preview.integrity} HULL`,
     `${preview.resources.provisions} PRO`,
@@ -1266,10 +1293,12 @@ function LoadoutPage({ seed, unlocked, selected, runMode, records, onSelect, onM
   if (preview.heartNotes > 0) previewParts.push(`${preview.heartNotes} NOTE`);
   const tamsinStrain = preview.crew.find((crew) => crew.id === 'tamsin')?.strain ?? 0;
   if (tamsinStrain > 0) previewParts.push(`TAMSIN +${tamsinStrain} STR`);
+  if (selectedRequisition === 'sounding_lead') previewParts.push('SHIFT-1 FAULTS');
+  if (selectedRequisition === 'primed_heart') previewParts.push('HEART LV 2');
   return (
     <MenuPage eyebrow="EXPEDITION SETUP" title="Choose starting equipment" onBack={onBack}>
       <div className="loadout-setup">
-        <p className="loadout-intro">Choose a difficulty and up to one unlocked relic. The exact starting resources appear beside the options.</p>
+        <p className="loadout-intro">Choose a difficulty, up to one unlocked relic, and an optional Echo Shard warrant. Starting resources update live.</p>
         <fieldset className="descent-mode" data-testid="descent-mode">
           <legend>DESCENT CONDITIONS</legend>
           <div className="descent-mode-options">
@@ -1307,6 +1336,31 @@ function LoadoutPage({ seed, unlocked, selected, runMode, records, onSelect, onM
           );
         })}
       </div>
+      <section className="warrants" aria-labelledby="echo-warrants-title" data-testid="echo-requisitions">
+        <span className="kicker">ECHO SHARD RESERVE // {echoShards} AVAILABLE</span>
+        <h2 id="echo-warrants-title">Echo Requisitions</h2>
+        <p className="loadout-intro">Optional single-expedition warrants paid from Chronicle Echo Shards (1 earned per run, or 1 per Heart Note). Provisioned runs do not set pure best scores or Moon Contract medals.</p>
+        <div className="loadout-grid" role="radiogroup" aria-label="Echo requisition">
+          <label className={`relic-card none-card ${selectedRequisition === null ? 'is-selected' : ''}`} data-testid="requisition-none">
+            <input type="radio" name="requisition" value="none" checked={selectedRequisition === null} onChange={() => onRequisition(null)} />
+            <span>PURE RUN // 0 SHARDS</span><strong>No warrant</strong>
+            <p>Descend unprovisioned. Keeps pure Chronicle best-score and Moon Contract eligibility.</p>
+            <small>No Echo Shards spent.</small>
+          </label>
+          {ECHO_REQUISITIONS.map((warrant) => {
+            const affordable = echoShards >= warrant.cost;
+            return (
+              <label className={`relic-card ${selectedRequisition === warrant.id ? 'is-selected' : ''} ${affordable ? '' : 'is-short'}`} key={warrant.id} data-testid={`requisition-${warrant.id}`}>
+                <input type="radio" name="requisition" value={warrant.id} checked={selectedRequisition === warrant.id} disabled={!affordable} onChange={() => onRequisition(warrant.id)} />
+                <span>{affordable ? `${warrant.cost} ECHO SHARDS` : `NEEDS ${warrant.cost} SHARDS`}</span>
+                <strong>{warrant.name}</strong>
+                <p>{warrant.description}</p>
+                <small>{warrant.startingEffect}</small>
+              </label>
+            );
+          })}
+        </div>
+      </section>
       <section className="contracts" aria-labelledby="moon-contracts-title" data-testid="moon-contracts">
         <span className="kicker">CURATED FIXED-SEED CHALLENGES</span>
         <h2 id="moon-contracts-title">Moon Contracts</h2>
@@ -1333,7 +1387,7 @@ function LoadoutPage({ seed, unlocked, selected, runMode, records, onSelect, onM
           })}
         </div>
       </section>
-      <div className="loadout-footer"><span>SEED // {seed}</span><button className="primary-action" type="button" onClick={onBegin} data-testid="begin-descent"><span>{runMode === 'black_descent' ? 'Start with Black Descent resources and scoring.' : 'Start with the selected equipment.'}</span><b>{runMode === 'black_descent' ? 'START BLACK DESCENT' : 'START EXPEDITION'}</b></button></div>
+      <div className="loadout-footer"><span>SEED // {seed}{activeWarrant ? ` · −${activeWarrant.cost} SHARDS` : ''}</span><button className="primary-action" type="button" onClick={onBegin} data-testid="begin-descent"><span>{activeWarrant ? `Spend ${activeWarrant.cost} Echo Shards for ${activeWarrant.name}.` : runMode === 'black_descent' ? 'Start with Black Descent resources and scoring.' : 'Start with the selected equipment.'}</span><b>{runMode === 'black_descent' ? 'START BLACK DESCENT' : 'START EXPEDITION'}</b></button></div>
     </MenuPage>
   );
 }
@@ -1371,7 +1425,7 @@ function TitleScreen({ seed, hasSave, savePreview, notice, onSeed, onNew, onCont
         <p>Run seven missions inside a living moon. Staff Orison, manage damage and strain, and recover three Heart Notes.</p>
         {notice && <div className="notice" role="status">{notice}</div>}
         <div className="title-actions">
-          {hasSave && <button className="primary-action" type="button" onClick={onContinue} data-testid="continue-run"><span>{savePreview ? `SHIFT ${savePreview.shift}/7 · ${savePreview.seed}${savePreview.runMode === 'black_descent' ? ' · BLACK DESCENT' : ''}${savePreview.relicName ? ` · ${savePreview.relicName}` : ''}` : 'Return to Orison'}</span><b>CONTINUE</b></button>}
+          {hasSave && <button className="primary-action" type="button" onClick={onContinue} data-testid="continue-run"><span>{savePreview ? `SHIFT ${savePreview.shift}/7 · ${savePreview.seed}${savePreview.runMode === 'black_descent' ? ' · BLACK DESCENT' : ''}${savePreview.relicName ? ` · ${savePreview.relicName}` : ''}${savePreview.warrantName ? ` · ${savePreview.warrantName}` : ''}` : 'Return to Orison'}</span><b>CONTINUE</b></button>}
           <button className={hasSave ? 'secondary-action' : 'primary-action'} type="button" onClick={onNew} data-testid="new-run">
             <span>{hasSave ? 'Replace the current autosave' : 'Choose difficulty and equipment'}</span><b>NEW EXPEDITION</b>
           </button>
@@ -1404,6 +1458,7 @@ export function GameApp() {
   const [inspectedRoomSlot, setInspectedRoomSlot] = useState<number | null>(null);
   const [selectedRelic, setSelectedRelic] = useState<RelicId | null>(null);
   const [selectedRunMode, setSelectedRunMode] = useState<RunMode>('standard');
+  const [selectedRequisition, setSelectedRequisition] = useState<EchoRequisitionId | null>(null);
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [legacy, setLegacy] = useState<LegacyState>(() => createLegacyState());
   const [hasSave, setHasSave] = useState(false);
@@ -1416,6 +1471,8 @@ export function GameApp() {
   const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null);
   const [installStatus, setInstallStatus] = useState<InstallStatus>('browser');
   const stateRef = useRef<GameState | null>(null);
+  const legacyRef = useRef<LegacyState>(legacy);
+  const pendingPrologueWarrant = useRef<EchoRequisitionId | null>(null);
   const recordedCompletion = useRef<string | null>(null);
 
   useEffect(() => {
@@ -1426,7 +1483,13 @@ export function GameApp() {
     if (autosave) {
       try {
         const saved = deserialize(autosave);
-        setSavePreview({ seed: saved.seed, shift: saved.shift, runMode: saved.runMode, relicName: saved.startingRelic ? RELICS.find((relic) => relic.id === saved.startingRelic)?.name ?? null : null });
+        setSavePreview({
+          seed: saved.seed,
+          shift: saved.shift,
+          runMode: saved.runMode,
+          relicName: saved.startingRelic ? RELICS.find((relic) => relic.id === saved.startingRelic)?.name ?? null : null,
+          warrantName: getEchoRequisition(getRunRequisition(saved))?.name ?? null,
+        });
       } catch {
         setSavePreview(null);
       }
@@ -1435,6 +1498,7 @@ export function GameApp() {
     setSettings(loadedSettings);
     choirAudio.setEnabled(!loadedSettings.muted);
     const loadedLegacy = loadLegacy(localStorage.getItem(LEGACY_KEY));
+    legacyRef.current = loadedLegacy;
     setLegacy(loadedLegacy);
     localStorage.setItem(LEGACY_KEY, serializeLegacy(loadedLegacy));
   }, []);
@@ -1453,7 +1517,8 @@ export function GameApp() {
 
   useEffect(() => {
     if (selectedRelic && !legacy.relics.includes(selectedRelic)) setSelectedRelic(null);
-  }, [legacy, selectedRelic]);
+    if (selectedRequisition && !canAffordRequisition(legacy, selectedRequisition)) setSelectedRequisition(null);
+  }, [legacy, selectedRelic, selectedRequisition]);
 
   useEffect(() => {
     stateRef.current = view?.state as GameState | null;
@@ -1461,7 +1526,13 @@ export function GameApp() {
     if (view.state.phase !== 'complete') {
       localStorage.setItem(AUTOSAVE_KEY, serialize(view.state as GameState));
       setHasSave(true);
-      setSavePreview({ seed: view.state.seed, shift: view.state.shift, runMode: view.state.runMode, relicName: view.state.startingRelic ? RELICS.find((relic) => relic.id === view.state.startingRelic)?.name ?? null : null });
+      setSavePreview({
+        seed: view.state.seed,
+        shift: view.state.shift,
+        runMode: view.state.runMode,
+        relicName: view.state.startingRelic ? RELICS.find((relic) => relic.id === view.state.startingRelic)?.name ?? null : null,
+        warrantName: getEchoRequisition(getRunRequisition(view.state))?.name ?? null,
+      });
       return;
     }
 
@@ -1471,14 +1542,41 @@ export function GameApp() {
     const completionKey = `${view.state.seed}:${view.state.ending ?? 'lost'}`;
     if (recordedCompletion.current === completionKey) return;
     recordedCompletion.current = completionKey;
-    const next = recordLegacyRun(legacy, view.state as GameState);
+    const next = recordLegacyRun(legacyRef.current, view.state as GameState);
+    legacyRef.current = next;
     setLegacy(next);
     localStorage.setItem(LEGACY_KEY, serializeLegacy(next));
   }, [view]); // The completion guard deliberately keeps this tied to state transitions.
 
-  const startRun = useCallback((runSeed = seed, relicId: RelicId | null = selectedRelic, runMode: RunMode = selectedRunMode, showPrologue = false) => {
-    const state = createRun({ seed: runSeed, runMode, ...(relicId ? { relicId } : {}) });
+  const startRun = useCallback((
+    runSeed = seed,
+    relicId: RelicId | null = selectedRelic,
+    runMode: RunMode = selectedRunMode,
+    showPrologue = false,
+    requisitionId: EchoRequisitionId | null = null,
+  ) => {
+    if (requisitionId && !canAffordRequisition(legacyRef.current, requisitionId)) {
+      setSelectedRequisition(null);
+      setNotice('Not enough Echo Shards for that warrant.');
+      return;
+    }
+    if (requisitionId) {
+      const updatedLegacy = spendEchoShardsForRequisition(legacyRef.current, requisitionId);
+      legacyRef.current = updatedLegacy;
+      setLegacy(updatedLegacy);
+      localStorage.setItem(LEGACY_KEY, serializeLegacy(updatedLegacy));
+      pendingPrologueWarrant.current = showPrologue ? requisitionId : null;
+    } else {
+      pendingPrologueWarrant.current = null;
+    }
+    const state = createRequisitionedRun({
+      seed: runSeed,
+      runMode,
+      ...(relicId ? { relicId } : {}),
+      ...(requisitionId ? { requisitionId } : {}),
+    });
     setSeed(runSeed);
+    setSelectedRequisition(null);
     setView(selectGameView(state));
     setSelectedCrew(null);
     setSelectedBuildSlot(null);
@@ -1512,7 +1610,13 @@ export function GameApp() {
       setSurface('game');
       setNotice(null);
       setChartStatus(null);
-      setSavePreview({ seed: state.seed, shift: state.shift, runMode: state.runMode, relicName: state.startingRelic ? RELICS.find((relic) => relic.id === state.startingRelic)?.name ?? null : null });
+      setSavePreview({
+        seed: state.seed,
+        shift: state.shift,
+        runMode: state.runMode,
+        relicName: state.startingRelic ? RELICS.find((relic) => relic.id === state.startingRelic)?.name ?? null : null,
+        warrantName: getEchoRequisition(getRunRequisition(state))?.name ?? null,
+      });
       resetDocumentScroll();
       void choirAudio.wake();
     } catch {
@@ -1646,6 +1750,7 @@ export function GameApp() {
   const prepareLoadout = (runSeed = seed, runMode: RunMode = 'standard') => {
     setSeed(runSeed);
     setSelectedRunMode(runMode);
+    setSelectedRequisition(null);
     setReturnSurface(surface);
     setSurface('loadout');
     resetDocumentScroll();
@@ -1654,6 +1759,25 @@ export function GameApp() {
     setSeed(record.seed);
     setSelectedRunMode(record.runMode);
     setSelectedRelic(record.startingRelic && legacy.relics.includes(record.startingRelic) ? record.startingRelic : null);
+    setSelectedRequisition(null);
+    setSurface('loadout');
+    resetDocumentScroll();
+  };
+  const abortPrologue = () => {
+    const pending = pendingPrologueWarrant.current;
+    if (pending) {
+      const refunded = refundEchoShardsForRequisition(legacyRef.current, pending);
+      legacyRef.current = refunded;
+      setLegacy(refunded);
+      localStorage.setItem(LEGACY_KEY, serializeLegacy(refunded));
+      setSelectedRequisition(pending);
+      pendingPrologueWarrant.current = null;
+      localStorage.removeItem(AUTOSAVE_KEY);
+      stateRef.current = null;
+      setView(null);
+      setHasSave(false);
+      setSavePreview(null);
+    }
     setSurface('loadout');
     resetDocumentScroll();
   };
@@ -1670,6 +1794,8 @@ export function GameApp() {
     const restored = parseProgressBackup(serialized.trim());
     localStorage.setItem(LEGACY_KEY, serializeLegacy(restored.legacy));
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(restored.settings));
+    legacyRef.current = restored.legacy;
+    pendingPrologueWarrant.current = null;
     setLegacy(restored.legacy);
     setSettings(restored.settings);
     setFeedback([]);
@@ -1684,7 +1810,13 @@ export function GameApp() {
       setView(selectGameView(restored.run));
       setSeed(restored.run.seed);
       setHasSave(true);
-      setSavePreview({ seed: restored.run.seed, shift: restored.run.shift, runMode: restored.run.runMode, relicName: restored.run.startingRelic ? RELICS.find((relic) => relic.id === restored.run!.startingRelic)?.name ?? null : null });
+      setSavePreview({
+        seed: restored.run.seed,
+        shift: restored.run.shift,
+        runMode: restored.run.runMode,
+        relicName: restored.run.startingRelic ? RELICS.find((relic) => relic.id === restored.run!.startingRelic)?.name ?? null : null,
+        warrantName: getEchoRequisition(getRunRequisition(restored.run))?.name ?? null,
+      });
     } else {
       localStorage.removeItem(AUTOSAVE_KEY);
       stateRef.current = null;
@@ -1709,8 +1841,8 @@ export function GameApp() {
 
   const shellClasses = ['app-root', settings.highContrast ? 'high-contrast' : '', settings.reducedMotion ? 'reduced-motion' : ''].filter(Boolean).join(' ');
   if (surface === 'title') return <div className={shellClasses}><TitleScreen seed={seed} hasSave={hasSave} savePreview={savePreview} notice={notice} onSeed={setSeed} onNew={() => prepareLoadout(seed, new URLSearchParams(window.location.search).get('mode') === 'black_descent' ? 'black_descent' : 'standard')} onContinue={continueRun} onNavigate={openMenuPage} /></div>;
-  if (surface === 'loadout') return <div className={shellClasses}><LoadoutPage seed={seed} unlocked={legacy.relics} selected={selectedRelic} runMode={selectedRunMode} records={legacy.records} onSelect={setSelectedRelic} onMode={setSelectedRunMode} onLaunchContract={(contract) => startRun(contract.seed, contract.startingRelic, contract.runMode, true)} onBegin={() => startRun(seed, selectedRelic, selectedRunMode, true)} onBack={goBack} /></div>;
-  if (surface === 'prologue' && view) return <div className={shellClasses}><ProloguePage view={view} onEnter={() => { setSurface('game'); resetDocumentScroll(); void choirAudio.wake(); }} onAbort={() => { setSurface('loadout'); resetDocumentScroll(); }} /></div>;
+  if (surface === 'loadout') return <div className={shellClasses}><LoadoutPage seed={seed} unlocked={legacy.relics} selected={selectedRelic} runMode={selectedRunMode} echoShards={legacy.echoShards} selectedRequisition={selectedRequisition} records={legacy.records} onSelect={setSelectedRelic} onMode={setSelectedRunMode} onRequisition={setSelectedRequisition} onLaunchContract={(contract) => startRun(contract.seed, contract.startingRelic, contract.runMode, true, null)} onBegin={() => startRun(seed, selectedRelic, selectedRunMode, true, selectedRequisition)} onBack={goBack} /></div>;
+  if (surface === 'prologue' && view) return <div className={shellClasses}><ProloguePage view={view} onEnter={() => { pendingPrologueWarrant.current = null; setSurface('game'); resetDocumentScroll(); void choirAudio.wake(); }} onAbort={abortPrologue} /></div>;
   if (surface === 'pause' && view) return <div className={shellClasses}><ExpeditionMenu view={view} onNavigate={openMenuPage} onTitle={() => { setSurface('title'); resetDocumentScroll(); }} onBack={() => { setSurface('game'); resetDocumentScroll(); }} /></div>;
   if (surface === 'manual') return <div className={shellClasses}><ManualPage onBack={goBack} /></div>;
   if (surface === 'chronicle') return <div className={shellClasses}><Chronicle legacy={legacy} onRetry={prepareArchivedRun} onBack={goBack} /></div>;

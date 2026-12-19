@@ -6,7 +6,17 @@ export type RunStatus = 'playing' | 'won' | 'lost';
 export type RunPhase = 'planning' | 'event' | 'development' | 'finale' | 'complete';
 export type EndingId = 'harvest' | 'harmonize' | 'seal';
 export type RelicId = 'heart_splinter' | 'vesper_tuning_fork' | 'oathkeepers_latch';
+export type EchoRequisitionId = 'sounding_lead' | 'sealed_rations' | 'primed_heart';
 export type RunMode = 'standard' | 'black_descent';
+
+export interface EchoRequisitionDefinition {
+  id: EchoRequisitionId;
+  name: string;
+  cost: number;
+  description: string;
+  startingEffect: string;
+  summaryTag: string;
+}
 
 export interface CrewDefinition {
   id: CrewId;
@@ -179,6 +189,8 @@ export interface RunRecord {
   scars: number;
   fulfilledVows: number;
   crew: RunCrewRecord[];
+  requisitionId?: EchoRequisitionId;
+  echoShardsSpent?: number;
   commandTrace?: Command[];
 }
 
