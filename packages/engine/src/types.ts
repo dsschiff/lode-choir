@@ -6,7 +6,17 @@ export type RunStatus = 'playing' | 'won' | 'lost';
 export type RunPhase = 'planning' | 'event' | 'development' | 'finale' | 'complete';
 export type EndingId = 'harvest' | 'harmonize' | 'seal';
 export type RelicId = 'heart_splinter' | 'vesper_tuning_fork' | 'oathkeepers_latch';
+export type EchoRequisitionId = 'sounding_lead' | 'sealed_rations' | 'primed_heart';
 export type RunMode = 'standard' | 'black_descent';
+
+export interface EchoRequisitionDefinition {
+  id: EchoRequisitionId;
+  name: string;
+  cost: number;
+  description: string;
+  startingEffect: string;
+  summaryTag: string;
+}
 
 export interface CrewDefinition {
   id: CrewId;
@@ -94,6 +104,25 @@ export interface RoomAssignmentForecast {
   conditions: readonly string[];
 }
 
+export type ModuleCouplingId = 'heart_link' | 'drill_link' | 'ward_infirmary_link' | 'ward_resonance_link';
+
+export interface ModuleCoupling {
+  id: ModuleCouplingId;
+  label: string;
+  effect: string;
+  targetModuleId: ModuleId;
+  targetSlot: number;
+  partnerModuleId: ModuleId;
+  partnerSlot: number;
+  appliesTo: 'placed' | 'adjacent';
+}
+
+export interface ModulePlacementForecast {
+  moduleId: ModuleId;
+  slot: number;
+  couplings: readonly ModuleCoupling[];
+}
+
 export interface EventChoice {
   label: string;
   consequence: string;
@@ -179,6 +208,72 @@ export interface RunRecord {
   scars: number;
   fulfilledVows: number;
   crew: RunCrewRecord[];
+  requisitionId?: EchoRequisitionId;
+  echoShardsSpent?: number;
+  commandTrace?: Command[];
+}
+
+export interface ReplayChamberStaffing {
+  slot: number;
+  moduleId: ModuleId;
+  moduleName: string;
+  level: number;
+  crewId: CrewId;
+  crewName: string;
+}
+
+export interface ReplayShiftCrewState {
+  id: CrewId;
+  name: string;
+  strain: number;
+  loyalty: number;
+  vowProgress: number;
+  scar: string | null;
+  signatureUnlocked: boolean;
+}
+
+export interface ReplayShiftSummary {
+  shift: number;
+  routeId: string;
+  routeTitle: string;
+  routeKind: RouteKind;
+  staffing: ReplayChamberStaffing[];
+  routeLeader: CrewId | null;
+  routeLeaderName: string | null;
+  eventTitle: string | null;
+  eventChoiceLabel: string | null;
+  workshopAction: string | null;
+  integrity: number;
+  maxIntegrity: number;
+  resources: Record<ResourceId, number>;
+  heartNotes: number;
+  crew: ReplayShiftCrewState[];
+  outcomeNote: string | null;
+}
+
+export type ContractMedal = 'bronze' | 'silver' | 'gold';
+
+export interface MoonContractTargets {
+  bronze: number;
+  silver: number;
+  gold: number;
+}
+
+export interface MoonContract {
+  id: string;
+  title: string;
+  seed: string;
+  runMode: RunMode;
+  startingRelic: RelicId | null;
+  premise: string;
+  targets: MoonContractTargets;
+}
+
+export interface MoonContractProgress {
+  contractId: string;
+  attempts: number;
+  bestScore: number | null;
+  medal: ContractMedal | null;
 }
 
 export interface RunCrewRecord {

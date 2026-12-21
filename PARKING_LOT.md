@@ -14,8 +14,13 @@ Reversible decisions recorded during autonomous development. These do not block 
 - **Personal missions:** every route names one crew stake and advances that vow at most
   once only while that crewmember is on duty. Keep the rest-versus-progress choice and
   the live hull/vow/ration forecast visible so character attachment competes with survival.
-- **Echo Shards:** retain the migrated counter internally, but keep it out of the visible
-  Chronicle until it buys a real choice. Scores and run records carry replay value now.
+- **Echo Shards:** visible in the Chronicle reserve and Loadout requisitions strip. Completed
+  expeditions award 1 Echo Shard minimum (or 1 per recovered Heart Note) to fund optional
+  single-expedition warrants: Sounding Lead (2 shards: reveal shift-one faults and +1 lumen),
+  Sealed Iron Rations (3 shards: +2 provisions), and Primed Heart Core (4 shards: start with
+  Heart Engine at level 2). Pure unprovisioned runs remain the default and keep official
+  Chronicle best-score and Moon Contract medal eligibility; provisioned runs are tagged with
+  their warrant and shard cost in RunRecord and Shift Dossiers.
 - **Expedition scale:** the vertical slice uses three chamber operators plus one
   optional route leader. Larger away teams, equipment loadouts, and tactical route maps
   remain post-playtest expansions rather than prerequisites for the first run.

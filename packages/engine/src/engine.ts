@@ -18,8 +18,10 @@ import type {
   GameState,
   GameView,
   LogEntry,
+  ModuleCoupling,
   ModuleDefinition,
   ModuleId,
+  ModulePlacementForecast,
   ModuleState,
   ResourceId,
   RelicId,
@@ -359,6 +361,93 @@ function hasAdjacentModule(state: GameState, module: ModuleState, id: ModuleId):
   return state.modules.some((candidate) => candidate.id === id && adjacent(candidate.slot, module.slot));
 }
 
+function couplingForPair(
+  targetModuleId: ModuleId,
+  targetSlot: number,
+  partnerModuleId: ModuleId,
+  partnerSlot: number,
+  appliesTo: 'placed' | 'adjacent',
+): ModuleCoupling | null {
+  if (targetModuleId !== 'heart_engine' && partnerModuleId === 'heart_engine') {
+    return {
+      id: 'heart_link',
+      label: 'HEART LINK',
+      effect: 'operates 1 level stronger',
+      targetModuleId,
+      targetSlot,
+      partnerModuleId,
+      partnerSlot,
+      appliesTo,
+    };
+  }
+  if (targetModuleId === 'foundry' && partnerModuleId === 'deep_drill') {
+    return {
+      id: 'drill_link',
+      label: 'DRILL LINK',
+      effect: '+1 hull repair & +1 alloy (strain < 4)',
+      targetModuleId,
+      targetSlot,
+      partnerModuleId,
+      partnerSlot,
+      appliesTo,
+    };
+  }
+  if (targetModuleId === 'infirmary' && partnerModuleId === 'ward_array') {
+    return {
+      id: 'ward_infirmary_link',
+      label: 'WARD LINK',
+      effect: '+1 protection (strain < 4)',
+      targetModuleId,
+      targetSlot,
+      partnerModuleId,
+      partnerSlot,
+      appliesTo,
+    };
+  }
+  if (targetModuleId === 'resonance_chamber' && partnerModuleId === 'ward_array') {
+    return {
+      id: 'ward_resonance_link',
+      label: 'WARD LINK',
+      effect: '+1 lumen (strain < 4)',
+      targetModuleId,
+      targetSlot,
+      partnerModuleId,
+      partnerSlot,
+      appliesTo,
+    };
+  }
+  return null;
+}
+
+export function activeModuleCouplings(state: GameState, slot: number): ModuleCoupling[] {
+  const module = state.modules.find((candidate) => candidate.slot === slot);
+  if (!module) throw new Error(`No chamber exists in slot ${slot}.`);
+  const couplings: ModuleCoupling[] = [];
+  for (const neighbor of state.modules) {
+    if (neighbor.slot === slot || !adjacent(slot, neighbor.slot)) continue;
+    const coupling = couplingForPair(module.id, module.slot, neighbor.id, neighbor.slot, 'placed');
+    if (coupling) couplings.push(coupling);
+  }
+  return couplings;
+}
+
+export function forecastModulePlacement(state: GameState, moduleId: ModuleId, slot: number): ModulePlacementForecast {
+  moduleDefinition(moduleId);
+  if (!Number.isInteger(slot) || slot < 0 || slot > 8) throw new Error(`Invalid chamber slot: ${slot}.`);
+  if (state.modules.some((candidate) => candidate.slot === slot)) {
+    throw new Error(`Chamber slot ${slot} is already occupied.`);
+  }
+  const couplings: ModuleCoupling[] = [];
+  for (const neighbor of state.modules) {
+    if (!adjacent(slot, neighbor.slot)) continue;
+    const onPlaced = couplingForPair(moduleId, slot, neighbor.id, neighbor.slot, 'placed');
+    if (onPlaced) couplings.push(onPlaced);
+    const onAdjacent = couplingForPair(neighbor.id, neighbor.slot, moduleId, slot, 'adjacent');
+    if (onAdjacent) couplings.push(onAdjacent);
+  }
+  return { moduleId, slot, couplings };
+}
+
 function addResource(state: GameState, id: ResourceId, amount: number): void {
   state.resources[id] = Math.max(0, state.resources[id] + amount);
 }
@@ -407,10 +496,11 @@ interface RoomResolution {
   repair: number;
 }
 
-function roomStrength(state: GameState, module: ModuleState, crewId: CrewId): number {
+function roomStrength(state: GameState, module: ModuleState, crewId: CrewId, initialStrain?: ReadonlyMap<CrewId, number>): number {
   const crew = state.crew.find((candidate) => candidate.id === crewId)!;
+  const strain = initialStrain?.get(crewId) ?? crew.strain;
   const heartAdjacency = module.id !== 'heart_engine' && hasAdjacentModule(state, module, 'heart_engine') ? 1 : 0;
-  const orinBonus = crewId === 'orin' && crew.signatureUnlocked && crew.strain < 4 ? 1 : 0;
+  const orinBonus = crewId === 'orin' && crew.signatureUnlocked && strain < 4 ? 1 : 0;
   return module.level + heartAdjacency + orinBonus;
 }
 
@@ -433,6 +523,9 @@ export function forecastRoomAssignment(state: GameState, slot: number, crewId: C
   };
   const talentActive = crew.strain < 4;
   if (!talentActive) forecast.conditions = ['PRESSURED: extra room-output bonuses are suppressed at 4+ strain.'];
+  if (module.id !== 'heart_engine' && hasAdjacentModule(state, module, 'heart_engine')) {
+    forecast.conditions = [...forecast.conditions, 'HEART LINK: +1 room level from adjacent Heart Engine.'];
+  }
 
   if (module.id === 'heart_engine') {
     forecast.resources.provisions = strength + (crewId === 'mara' && talentActive ? 1 : 0);
@@ -467,18 +560,46 @@ export function forecastRoomAssignment(state: GameState, slot: number, crewId: C
     if (crewId === 'orin') forecast.conditions = [...forecast.conditions, 'Orin adds 1 hull repair.'];
     if (crewId === 'sable') forecast.conditions = [...forecast.conditions, 'Reveals the chosen mission fault.'];
   } else if (module.id === 'foundry') {
-    forecast.alloyCost = 1;
-    forecast.integrityRepair = state.resources.alloy > 0
-      ? strength + (hasAdjacentModule(state, module, 'deep_drill') ? 1 : 0)
-      : 0;
-    if (state.resources.alloy === 0) forecast.conditions = [...forecast.conditions, 'Needs 1 alloy to operate.'];
+    const drillLinked = hasAdjacentModule(state, module, 'deep_drill');
+    const canSmelt = state.resources.alloy > 0;
+    forecast.alloyCost = canSmelt ? 1 : 0;
+    forecast.integrityRepair = canSmelt ? strength + (drillLinked ? 1 : 0) : 0;
+    if (drillLinked && talentActive) forecast.resources.alloy = 1;
+    if (drillLinked) {
+      forecast.conditions = [
+        ...forecast.conditions,
+        talentActive
+          ? 'DRILL LINK: +1 hull repair and +1 alloy from adjacent Deep Drill.'
+          : 'DRILL LINK: +1 hull repair (+1 alloy suppressed at 4+ strain).',
+      ];
+    }
+    if (!canSmelt) forecast.conditions = [...forecast.conditions, 'Needs 1 alloy to operate.'];
   } else if (module.id === 'infirmary') {
     forecast.allCrewStrain = -strength;
+    if (hasAdjacentModule(state, module, 'ward_array')) {
+      if (talentActive) forecast.protection += 1;
+      forecast.conditions = [
+        ...forecast.conditions,
+        talentActive
+          ? 'WARD LINK: +1 protection from adjacent Ward Array.'
+          : 'WARD LINK: +1 protection suppressed at 4+ strain.',
+      ];
+    }
   } else if (module.id === 'resonance_chamber') {
-    forecast.resources.lumen = strength;
+    const wardLinked = hasAdjacentModule(state, module, 'ward_array');
+    const lumenGain = strength + (wardLinked && talentActive ? 1 : 0);
+    forecast.resources.lumen = lumenGain;
+    if (wardLinked) {
+      forecast.conditions = [
+        ...forecast.conditions,
+        talentActive
+          ? 'WARD LINK: +1 lumen from adjacent Ward Array.'
+          : 'WARD LINK: +1 lumen suppressed at 4+ strain.',
+      ];
+    }
     const canDecode = module.level >= 2
       && !state.storyFlags.includes('resonance:heart-note')
-      && state.resources.lumen + strength >= 3;
+      && state.resources.lumen + lumenGain >= 3;
     if (canDecode) {
       forecast.resources.lumen -= 3;
       forecast.heartNotes = 1;
@@ -492,12 +613,13 @@ export function forecastRoomAssignment(state: GameState, slot: number, crewId: C
 function resolveRooms(state: GameState, events: EngineEvent[]): RoomResolution {
   let ward = 0;
   let repair = 0;
+  const initialStrain = new Map(state.crew.map((crew) => [crew.id, crew.strain]));
   for (const module of state.modules) {
     const crewId = module.assignedCrew;
     if (!crewId) continue;
     const crew = state.crew.find((candidate) => candidate.id === crewId)!;
-    const talentActive = crew.strain < 4;
-    const strength = roomStrength(state, module, crewId);
+    const talentActive = (initialStrain.get(crewId) ?? crew.strain) < 4;
+    const strength = roomStrength(state, module, crewId, initialStrain);
     if (module.id === 'heart_engine') {
       const provisions = strength + (crewId === 'mara' && talentActive ? 1 : 0);
       addResource(state, 'provisions', provisions);
@@ -528,27 +650,37 @@ function resolveRooms(state: GameState, events: EngineEvent[]): RoomResolution {
         emit(state, events, 'room', `Ward Array: ${protection} protection.`);
       }
     } else if (module.id === 'foundry') {
-      const drillBonus = hasAdjacentModule(state, module, 'deep_drill') ? 1 : 0;
+      const drillLinked = hasAdjacentModule(state, module, 'deep_drill');
+      const drillBonus = drillLinked ? 1 : 0;
       const restored = strength + drillBonus;
+      const reclaimed = drillLinked && talentActive ? 1 : 0;
       if (state.resources.alloy > 0) {
         addResource(state, 'alloy', -1);
         repair += restored;
-        emit(state, events, 'room', `Cinder Foundry: −1 alloy, +${restored} hull.`, 'positive');
+        if (reclaimed > 0) addResource(state, 'alloy', reclaimed);
+        emit(state, events, 'room', `Cinder Foundry: −1 alloy, +${restored} hull${reclaimed > 0 ? ', +1 alloy reclaimed' : ''}.`, 'positive');
+      } else if (reclaimed > 0) {
+        addResource(state, 'alloy', reclaimed);
+        emit(state, events, 'room', 'Cinder Foundry: +1 alloy reclaimed from adjacent Deep Drill; needs 1 alloy to smelt hull.', 'positive');
       } else {
         emit(state, events, 'room', 'Cinder Foundry: no output because no alloy was available.', 'negative');
       }
     } else if (module.id === 'infirmary') {
       for (const target of state.crew) adjustStrain(state, target.id, -strength, events);
-      emit(state, events, 'room', `Mercy Berth: all crew −${strength} strain.`, 'positive');
+      const wardBonus = hasAdjacentModule(state, module, 'ward_array') && talentActive ? 1 : 0;
+      ward += wardBonus;
+      emit(state, events, 'room', `Mercy Berth: all crew −${strength} strain${wardBonus ? `, +${wardBonus} protection` : ''}.`, 'positive');
     } else if (module.id === 'resonance_chamber') {
-      addResource(state, 'lumen', strength);
+      const wardLinked = hasAdjacentModule(state, module, 'ward_array');
+      const lumenGain = strength + (wardLinked && talentActive ? 1 : 0);
+      addResource(state, 'lumen', lumenGain);
       if (module.level >= 2 && !state.storyFlags.includes('resonance:heart-note') && state.resources.lumen >= 3) {
         addResource(state, 'lumen', -3);
         recoverHeartNotes(state, 1, 'Resonance Chamber', events);
         state.storyFlags.push('resonance:heart-note');
         emit(state, events, 'progress', 'Resonance Chamber: −3 lumen, +1 Heart Note.', 'mystic');
       }
-      emit(state, events, 'room', `Resonance Chamber: +${strength} lumen before automatic decoding.`, 'mystic');
+      emit(state, events, 'room', `Resonance Chamber: +${lumenGain} lumen before automatic decoding.`, 'mystic');
     }
   }
   if (repair > 0) state.integrity = Math.min(maximumIntegrity(state), state.integrity + repair);
@@ -562,7 +694,7 @@ interface RouteResolution {
 
 function projectedWard(state: GameState): number {
   return state.modules.reduce((total, module) => {
-    if (module.id !== 'ward_array' || !module.assignedCrew) return total;
+    if (!module.assignedCrew) return total;
     return total + forecastRoomAssignment(state, module.slot, module.assignedCrew).protection;
   }, 0);
 }
@@ -584,21 +716,25 @@ function projectedRepair(state: GameState): number {
       if (crewId === 'orin' && talentActive) repair += 1;
     }
     if (module.id === 'ward_array') repair += Math.ceil(module.level / 2) + (crewId === 'orin' && talentActive ? 1 : 0);
-    if (module.id === 'foundry' && alloy > 0) {
-      alloy -= 1;
-      repair += strength + (hasAdjacentModule(state, module, 'deep_drill') ? 1 : 0);
+    if (module.id === 'foundry') {
+      const drillLinked = hasAdjacentModule(state, module, 'deep_drill');
+      if (alloy > 0) {
+        alloy -= 1;
+        repair += strength + (drillLinked ? 1 : 0);
+      }
+      if (drillLinked && talentActive) alloy += 1;
     }
   }
   return repair;
 }
 
-function projectedDamage(state: GameState, offer: RouteOffer, leader: CrewId | null, revealed: boolean): number {
+function projectedDamage(state: GameState, offer: RouteOffer, leader: CrewId | null, revealed: boolean, wardOverride?: number): number {
   const route = routeDefinition(offer.routeId);
   const leaderProtection = leader === 'mara' ? 1 : 0;
   const hiddenHazard = offer.hiddenComplication && !revealed
     ? state.runMode === 'black_descent' && route.hazard >= 3 ? 2 : 1
     : 0;
-  return Math.max(0, route.hazard + hiddenHazard - projectedWard(state) - leaderProtection);
+  return Math.max(0, route.hazard + hiddenHazard - (wardOverride ?? projectedWard(state)) - leaderProtection);
 }
 
 function projectedNetStrain(state: GameState, offer: RouteOffer, leader: CrewId | null, revealed: boolean): number {
@@ -654,7 +790,7 @@ function resolveRoute(state: GameState, room: RoomResolution, events: EngineEven
   const noteProgress = projectedRouteHeartNotes(state, offer);
   recoverHeartNotes(state, noteProgress, route.title, events);
 
-  const damage = projectedDamage(state, offer, leader, offer.revealed);
+  const damage = projectedDamage(state, offer, leader, offer.revealed, room.ward);
   state.integrity = Math.max(0, state.integrity - damage);
   if (leader === 'mara') emit(state, events, 'crew', 'Mara leads: 1 mission hazard prevented.', 'positive');
   if (leader === 'tamsin') {

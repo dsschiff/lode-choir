@@ -747,6 +747,66 @@ test('the workshop preselects an open chamber and explains build affordability',
   await expect(page.getByTestId('decision-echo')).toContainText('A second pressure berth opens');
 });
 
+test('development grid previews orthogonal chamber couplings and Room Inspector surfaces active links', async ({ page }) => {
+  await beginRun(page);
+  await page.evaluate(() => {
+    const state = window.__LODE_CHOIR__?.getState();
+    if (!state) throw new Error('Test hook unavailable.');
+    state.phase = 'development';
+    state.shift = 2;
+    state.resources.alloy = 5;
+    state.developmentChoices = ['foundry', 'infirmary', 'resonance_chamber'];
+    window.__LODE_CHOIR__?.refresh();
+  });
+
+  await expect(page.getByTestId('room-3')).toContainText('HEART LINK');
+  await expect(page.getByTestId('room-4')).toContainText('DRILL LINK');
+  await expect(page.getByTestId('room-5')).toContainText('WARD LINK');
+  await expect(page.getByTestId('room-6')).not.toContainText('LINK');
+
+  await page.getByTestId('preview-infirmary').click();
+  await expect(page.getByTestId('room-3')).toContainText('HEART LINK');
+  await expect(page.getByTestId('room-4')).not.toContainText('LINK');
+  await expect(page.getByTestId('room-5')).toContainText('WARD LINK');
+
+  await page.getByTestId('room-5').click();
+  await expect(page.getByTestId('placement-infirmary')).toContainText('WARD LINK');
+  await expect(page.getByTestId('placement-infirmary')).toContainText('+1 protection');
+  await expect(page.getByTestId('placement-resonance_chamber')).toContainText('WARD LINK');
+  await expect(page.getByTestId('placement-resonance_chamber')).toContainText('+1 lumen');
+  await expect(page.getByTestId('placement-foundry')).toContainText('NO LINK BONUS');
+
+  const devScan = await new AxeBuilder({ page }).analyze();
+  expect(devScan.violations, JSON.stringify(devScan.violations, null, 2)).toEqual([]);
+
+  for (const width of [320, 390, 768, 1280]) {
+    await page.setViewportSize({ width, height: width < 800 ? 844 : 900 });
+    const report = await page.evaluate(() => ({
+      horizontalOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      clipped: [...document.querySelectorAll<HTMLElement>('body *')].flatMap((element) => {
+        const text = element.textContent?.trim();
+        if (!text || element.children.length > 0 || element.classList.contains('sr-only') || element.getClientRects().length === 0) return [];
+        const style = getComputedStyle(element);
+        const clipped = (['hidden', 'clip'].includes(style.overflowX) && element.scrollWidth > element.clientWidth + 1)
+          || (['hidden', 'clip'].includes(style.overflowY) && element.scrollHeight > element.clientHeight + 1);
+        return clipped ? [{ tag: element.tagName, className: element.className, text: text.slice(0, 100) }] : [];
+      }),
+    }));
+    expect(report.horizontalOverflow, `development horizontal overflow at ${width}px`).toBeLessThanOrEqual(0);
+    expect(report.clipped, `development clipped text at ${width}px: ${JSON.stringify(report.clipped)}`).toEqual([]);
+  }
+
+  await page.getByTestId('build-infirmary').click();
+  const afterBuild = await page.evaluate(() => window.__LODE_CHOIR__?.getState());
+  expect(afterBuild?.modules.some((module) => module.id === 'infirmary' && module.slot === 5)).toBe(true);
+
+  await page.getByTestId('room-5').click();
+  const inspector = page.getByTestId('room-inspector');
+  await expect(inspector).toBeVisible();
+  await expect(inspector.getByTestId('inspector-couplings')).toContainText('WARD LINK');
+  await expect(inspector).toContainText('+1 protection');
+});
+
 test('charted routes hold, swap, refund, survive reload, and return next shift', async ({ page }) => {
   await beginRun(page);
   await page.getByTestId('route-0').click();
