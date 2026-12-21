@@ -316,6 +316,7 @@ h1, h2 { font-family: var(--serif); font-weight: 500; }
 .inspector-status span { min-height: 58px; display: grid; align-content: center; gap: 5px; padding: 9px; background: var(--ink-900); color: var(--bone-300); font-size: .56rem; line-height: 1.3; }
 .inspector-status b { color: var(--brass-400); font-size: .46rem; letter-spacing: .07em; }
 .inspector-output { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 10px; border: 1px solid rgba(88,225,220,.24); background: rgba(88,225,220,.05); }
+.inspector-output + .inspector-output { margin-top: 8px; }
 .inspector-output b { padding: 4px 6px; border: 1px solid var(--quiet-line); font-size: .56rem; font-weight: 500; }
 .inspector-output em { color: var(--brass-400); font-size: .55rem; font-style: normal; }
 .inspector-rule { margin: 10px 0; padding: 10px; border-left: 2px solid var(--brass-400); background: rgba(200,155,85,.05); }
@@ -332,6 +333,10 @@ h1, h2 { font-family: var(--serif); font-weight: 500; }
 .empty-room { border-style: dashed; color: rgba(184,173,150,.3); background: repeating-linear-gradient(135deg, #0c1115 0 7px, #0a0e12 8px 14px); }
 .empty-room > span { font: 1.8rem var(--serif); }
 .empty-room.is-selected { color: var(--vein-400); border-color: var(--vein-400); }
+.empty-room.has-link { border-style: solid; border-color: rgba(200,155,85,.55); color: var(--bone-100); grid-template-rows: auto auto auto; align-content: center; gap: 2px; }
+.empty-room.has-link > span { font-size: 1.15rem; line-height: 1; color: var(--brass-400); }
+.empty-room.has-link.is-selected { border-color: var(--vein-400); }
+.room-link-tag { max-width: 100%; color: var(--brass-400); font: 600 .44rem/1.15 var(--mono); font-style: normal; letter-spacing: .04em; }
 .citadel-caption { min-height: 36px; display: flex; align-items: center; justify-content: center; gap: 10px; padding-top: 8px; color: var(--bone-300); font-size: .56rem; line-height: 1.4; text-align: center; }
 .citadel-caption .tone-mark { width: 62px; flex: none; }
 .objective { margin-bottom: 14px; color: var(--bone-300); font-size: .7rem; line-height: 1.5; }
@@ -525,10 +530,15 @@ h1, h2 { font-family: var(--serif); font-weight: 500; }
 .workshop-state span { color: var(--brass-400); font-size: .54rem; letter-spacing: .08em; }
 .workshop-state b { font: 1.55rem var(--serif); }
 .workshop-state small { justify-self: end; color: var(--bone-300); font-size: .62rem; }
+.link-preview-bar { display: flex; flex-wrap: wrap; gap: 5px; margin: 10px 0 6px; }
+.link-preview-bar button { min-height: 44px; padding: 4px 9px; border: 1px solid var(--quiet-line); background: var(--ink-900); color: var(--bone-300); cursor: pointer; font-size: .5rem; letter-spacing: .06em; }
+.link-preview-bar button.is-selected { border-color: var(--vein-400); color: var(--vein-400); background: rgba(88,225,220,.08); }
 .slot-picker { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0 12px; }
-.slot-picker button { min-width: 68px; height: 48px; display: grid; place-content: center; gap: 2px; border: 1px solid var(--quiet-line); background: var(--ink-900); cursor: pointer; }
+.slot-picker button { min-width: 68px; min-height: 48px; padding: 5px 6px; display: grid; place-content: center; gap: 2px; border: 1px solid var(--quiet-line); background: var(--ink-900); cursor: pointer; }
 .slot-picker button span { color: var(--bone-300); font-size: .38rem; letter-spacing: .08em; }
 .slot-picker button b { font: .72rem var(--serif); }
+.slot-picker button em { color: var(--brass-400); font: 600 .38rem/1.15 var(--mono); font-style: normal; letter-spacing: .04em; }
+.slot-picker button.has-link { border-color: rgba(200,155,85,.5); }
 .slot-picker button.is-selected { border: 2px solid var(--vein-400); color: var(--vein-400); }
 .module-choices { display: grid; gap: 7px; }
 .workshop-section-heading { display: flex; justify-content: space-between; margin: 15px 0 7px; padding-bottom: 6px; border-bottom: 1px solid var(--quiet-line); }
@@ -536,6 +546,7 @@ h1, h2 { font-family: var(--serif); font-weight: 500; }
 .workshop-section-heading b { color: var(--bone-300); font-size: .52rem; font-weight: 400; }
 .module-choice { display: grid; grid-template-columns: 42px 1fr minmax(118px, auto); align-items: center; gap: 10px; padding: 12px; border: 1px solid var(--quiet-line); background: rgba(24,32,39,.62); }
 .module-choice.is-affordable { border-color: rgba(88,225,220,.4); }
+.module-choice.is-previewed { border-color: var(--brass-400); box-shadow: inset 0 0 0 1px rgba(200,155,85,.22); }
 .module-sigil { width: 32px; height: 32px; display: grid; place-items: center; border: 1px solid var(--vein-400); color: var(--vein-400); font: .6rem var(--serif); transform: rotate(45deg); }
 .module-blueprint { width: 42px; height: 48px; min-height: 0; display: grid; place-items: center; padding: 0; border: 1px solid rgba(88,225,220,.25); background: radial-gradient(circle, rgba(88,225,220,.08), transparent 70%); }
 .module-blueprint .room-machine { width: 34px; height: 34px; margin: 0; }
@@ -601,7 +612,7 @@ h1, h2 { font-family: var(--serif); font-weight: 500; }
 .feedback.positive { border-color: var(--brass-400); }
 
 .high-contrast { --bone-100: #fffced; --bone-300: #ded6c5; --quiet-line: rgba(238,230,210,.43); }
-.high-contrast .room, .high-contrast .route-card, .high-contrast .crew-card { border-width: 2px; }
+.high-contrast .room, .high-contrast .route-card, .high-contrast .crew-card, .high-contrast .slot-picker button.has-link, .high-contrast .link-preview-bar button.is-selected { border-width: 2px; }
 .reduced-motion *, .reduced-motion *::before, .reduced-motion *::after { scroll-behavior: auto !important; animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
 
 @keyframes trace-tone { from { stroke-dashoffset: 160; } to { stroke-dashoffset: 0; } }
@@ -691,6 +702,8 @@ h1, h2 { font-family: var(--serif); font-weight: 500; }
   .room-machine { width: 42px; height: 34px; transform: scale(.88); }
   .room strong { font-size: .62rem; }
   .room small { font-size: .54rem; max-width: 88px; }
+  .empty-room.has-link > span { font-size: .95rem; }
+  .room-link-tag { font-size: .4rem; }
   .room-inspector-backdrop { padding: 8px; place-items: start center; }
   .room-inspector { width: 100%; max-height: calc(100vh - 16px); padding: 16px 12px; }
   .inspector-heading { grid-template-columns: 72px 1fr; gap: 10px; padding-right: 26px; }
